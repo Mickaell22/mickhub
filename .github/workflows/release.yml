@@ -19,7 +19,10 @@ env:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    # Fijo, no ubuntu-latest: ubuntu-26.04 marca los binarios como x86-64-v3 (AVX2) y el
+    # cargador se niega a abrirlos en CPUs anteriores a Haswell ("CPU ISA level is lower
+    # than required"). 24.04 además es la base de Mint 22, así que su glibc siempre alcanza.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev
@@ -36,6 +39,12 @@ jobs:
           tar -C dist -czf mickhub-linux-x64.tar.gz MickHub
       - working-directory: cli
         run: dart pub get && dart compile exe bin/mickhub.dart -o ../app/mickhub-cli-linux-x64
+      - name: sin requisitos de CPU por encima de x86-64-v2
+        working-directory: app
+        run: |
+          for f in dist/MickHub/mickhub dist/MickHub/lib/*.so mickhub-cli-linux-x64; do
+            if readelf -n "$f" | grep -q 'x86-64-v[34]'; then echo "::error::$f exige x86-64-v3 o más"; exit 1; fi
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: linux
