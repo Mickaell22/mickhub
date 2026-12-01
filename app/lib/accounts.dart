@@ -262,15 +262,31 @@ Future<String?> _gh(List<String> args) async {
 /// Login exacto con que gh guardó la cuenta [user] (gh distingue mayúsculas y
 /// GitHub no: `Mickaell22Lucky` y `mickaell22Lucky` son la misma cuenta).
 Future<String?> ghLogin(String user) async {
-  final out = await _gh(['auth', 'status', '--json', 'hosts']);
-  if (out == null) return null;
+  final json = await _gh(['auth', 'status', '--json', 'hosts']);
+  if (json != null) return ghLoginIn(json, user);
+  // gh sin `--json` en auth status (Ubuntu 24.04 y Mint 22 traen 2.45): queda el texto, que
+  // según la versión sale por stdout o stderr.
+  try {
+    final r = await Process.run('gh', ['auth', 'status', '--hostname', 'github.com'], environment: {'GH_TOKEN': '', 'GITHUB_TOKEN': ''});
+    return ghLoginIn('${r.stdout}\n${r.stderr}', user);
+  } on ProcessException {
+    return null;
+  }
+}
+
+/// [ghLogin] sobre la salida de `gh auth status`: el JSON de gh nuevo o el texto de
+/// gh viejo ("Logged in to github.com account X", antes de 2.40 "... as X").
+String? ghLoginIn(String out, String user) {
+  Iterable<String> logins;
   try {
     final hosts = ((jsonDecode(out) as Map)['hosts'] as Map)['github.com'] as List? ?? const [];
-    for (final h in hosts) {
-      final login = (h as Map)['login'] as String?;
-      if (login != null && login.toLowerCase() == user.toLowerCase()) return login;
-    }
-  } catch (_) {}
+    logins = [for (final h in hosts) if ((h as Map)['login'] is String) h['login'] as String];
+  } catch (_) {
+    logins = [for (final m in RegExp(r'Logged in to github\.com (?:account|as) ([\w-]+)').allMatches(out)) m[1]!];
+  }
+  for (final l in logins) {
+    if (l.toLowerCase() == user.toLowerCase()) return l;
+  }
   return null;
 }
 

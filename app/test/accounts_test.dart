@@ -116,4 +116,17 @@ void main() {
     expect(ghLoginCommand('Trabajo', active: 'trabajo'), 'gh auth login --hostname github.com --git-protocol https --web');
     expect(ghLoginCommand('Trabajo'), 'gh auth login --hostname github.com --git-protocol https --web');
   });
+
+  test('ghLoginIn: login exacto desde el JSON de gh nuevo y el texto de gh viejo', () {
+    const json = '{"hosts":{"github.com":[{"login":"Mickaell22","active":true},{"login":"Mickaell22Lucky","active":false}]}}';
+    expect(ghLoginIn(json, 'mickaell22lucky'), 'Mickaell22Lucky');
+    expect(ghLoginIn(json, 'otra'), isNull);
+    // gh 2.45 (Ubuntu 24.04 / Mint 22): sin --json, la cuenta sale en el texto.
+    const texto = 'github.com\n  ✓ Logged in to github.com account Mickaell22 (keyring)\n  - Active account: true\n'
+        '  ✓ Logged in to github.com account Mickaell22Lucky (keyring)\n  - Active account: false\n';
+    expect(ghLoginIn(texto, 'MICKAELL22'), 'Mickaell22');
+    expect(ghLoginIn(texto, 'mickaell22lucky'), 'Mickaell22Lucky');
+    expect(ghLoginIn('  ✓ Logged in to github.com as mmoran-trabajo (/home/x/.config/gh/hosts.yml)', 'MMoran-Trabajo'), 'mmoran-trabajo');
+    expect(ghLoginIn('You are not logged into any GitHub hosts.', 'Mickaell22'), isNull);
+  });
 }
