@@ -346,6 +346,42 @@ Future<LoginIssue?> loginTarget(Target t) async {
   });
 }
 
+/// Guarda un token personal (PAT) pegado a mano, como el diálogo de GitHub
+/// Desktop cuando vence Azure: si la organización lo acepta, descarta la
+/// credencial vencida y lo guarda en el gestor de credenciales de git, con el
+/// usuario que va en la URL del remoto (en Azure es la organización). Devuelve
+/// null si quedó bien o, si no, por qué.
+Future<LoginIssue?> savePat(Target t, String pat, {String? username}) async {
+  final token = pat.trim();
+  if (token.isEmpty) return const LoginIssue('Pega el token.');
+  final s = await _verify(t, token);
+  if (s.state != SessionState.ok) {
+    return LoginIssue(
+      '${t.label} no aceptó el token (${s.detail.isEmpty ? s.label.toLowerCase() : s.detail}). '
+      'Revisa que sea de la organización ${t.name}, que no haya vencido y que tenga permiso Code (lectura y escritura).',
+    );
+  }
+  final old = await credentialFor(t);
+  if (old != null) await git(['credential', 'reject'], stdin: _credentialText(old), okCodes: {0, 1});
+  final fresh = {
+    'protocol': 'https',
+    'host': t.host,
+    if (t.provider == Provider.azure) 'path': t.name,
+    'username': username ?? old?['username'] ?? t.name,
+    'password': token,
+  };
+  await git(['credential', 'approve'], stdin: _credentialText(fresh), okCodes: {0, 1});
+  // Lo que importa es que git lo devuelva después: si el helper no lo guardó, se dice.
+  final back = await credentialFor(t);
+  if (back?['password'] != token) {
+    return LoginIssue('${t.label}: el token es válido, pero el gestor de credenciales de git no lo guardó.');
+  }
+  return null;
+}
+
+/// Página de Azure DevOps donde se crean los tokens personales.
+String azureTokensUrl(String org) => 'https://dev.azure.com/${Uri.encodeComponent(org)}/_usersSettings/tokens';
+
 /// Inicia sesión en todos los lugares de la cuenta que no estén conectados.
 /// Devuelve los errores (vacío si todo quedó bien).
 Future<List<LoginIssue>> login(Account a) async => [

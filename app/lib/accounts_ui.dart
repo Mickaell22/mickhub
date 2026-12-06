@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'accounts.dart';
 import 'avatar.dart';
 import 'settings.dart';
+import 'system.dart';
 import 'theme.dart';
 
 IconData targetIcon(Provider p) => p == Provider.github ? Icons.code : Icons.cloud_outlined;
@@ -349,7 +350,8 @@ Future<String?> pickAccount(BuildContext context, List<Account> accounts, String
 /// La sesión de [a] en [target] venció en medio de una operación: ofrece
 /// iniciar sesión. Devuelve true si quedó conectada (para reintentar).
 Future<bool> askLogin(BuildContext context, Account a, Target? target) async {
-  final go = await showDialog<bool>(
+  final azure = target?.provider == Provider.azure;
+  final go = await showDialog<String>(
     context: context,
     builder: (c) => AlertDialog(
       title: Row(
@@ -361,21 +363,125 @@ Future<bool> askLogin(BuildContext context, Account a, Target? target) async {
       ),
       content: Text(
         target?.provider == Provider.azure
-            ? 'Azure DevOps (${target!.name}) pide volver a iniciar sesión cada cierto tiempo. Se abrirá el login del '
-                  'Git Credential Manager y después se reintenta la operación.'
+            ? 'Azure DevOps (${target!.name}) pide volver a iniciar sesión cada cierto tiempo. Puedes entrar con el login '
+                  'del Git Credential Manager o pegar un token nuevo (PAT), como en GitHub Desktop. Después se reintenta la operación.'
             : 'El remoto rechazó la credencial. Inicia sesión otra vez y se reintenta la operación.',
       ),
       actions: [
-        TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Ahora no')),
+        TextButton(onPressed: () => Navigator.pop(c), child: const Text('Ahora no')),
+        if (azure)
+          OutlinedButton.icon(
+            onPressed: () => Navigator.pop(c, 'pat'),
+            icon: const Icon(Icons.key, size: 16),
+            label: const Text('Pegar un token (PAT)…'),
+          ),
         FilledButton.icon(
-          onPressed: () => Navigator.pop(c, true),
+          onPressed: () => Navigator.pop(c, 'login'),
           icon: const Icon(Icons.login, size: 16),
           label: const Text('Iniciar sesión'),
         ),
       ],
     ),
   );
-  if (go != true || !context.mounted) return false;
+  if (go == null || !context.mounted) return false;
+  if (go == 'pat') {
+    return await showDialog<bool>(context: context, builder: (_) => _PatDialog(target: target!)) == true;
+  }
   final s = await loginWithFeedback(context, a, only: target);
   return target == null ? s.state == SessionState.ok : (await checkTarget(target)).state == SessionState.ok;
+}
+
+/// Pegar un token personal (PAT) de Azure. Dueño de su controlador (ver el
+/// gotcha de diálogos en CLAUDE.md). Se cierra solo cuando el token quedó guardado.
+class _PatDialog extends StatefulWidget {
+  const _PatDialog({required this.target});
+  final Target target;
+
+  @override
+  State<_PatDialog> createState() => _PatDialogState();
+}
+
+class _PatDialogState extends State<_PatDialog> {
+  final _ctrl = TextEditingController();
+  var _hidden = true, _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final issue = await savePat(widget.target, _ctrl.text);
+    if (!mounted) return;
+    if (issue == null) return Navigator.pop(context, true);
+    setState(() {
+      _busy = false;
+      _error = issue.message;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final org = widget.target.name;
+    return AlertDialog(
+      title: Row(
+        children: [
+          const Icon(Icons.key, size: 18),
+          const SizedBox(width: 8),
+          Text('Token de Azure DevOps ($org)', style: const TextStyle(fontSize: 14)),
+        ],
+      ),
+      content: SizedBox(
+        width: 460,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Créalo en Azure DevOps (User settings, Personal access tokens) con el permiso Code de lectura y escritura, '
+              'cópialo y pégalo aquí. Se prueba contra la organización antes de guardarlo en el gestor de credenciales de git.',
+            ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () => openFolder(azureTokensUrl(org)),
+                icon: const Icon(Icons.open_in_new, size: 14),
+                label: const Text('Crear un token en Azure DevOps'),
+              ),
+            ),
+            TextField(
+              controller: _ctrl,
+              autofocus: true,
+              obscureText: _hidden,
+              enabled: !_busy,
+              onSubmitted: (_) => _busy ? null : _save(),
+              decoration: InputDecoration(
+                hintText: 'Token (PAT)',
+                errorText: _error,
+                errorMaxLines: 4,
+                suffixIcon: IconButton(
+                  tooltip: _hidden ? 'Mostrar' : 'Ocultar',
+                  onPressed: () => setState(() => _hidden = !_hidden),
+                  icon: Icon(_hidden ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 16),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: _busy ? null : () => Navigator.pop(context), child: const Text('Cancelar')),
+        FilledButton(
+          onPressed: _busy ? null : _save,
+          child: _busy ? const SizedBox.square(dimension: 14, child: CircularProgressIndicator(strokeWidth: 2)) : const Text('Guardar y reintentar'),
+        ),
+      ],
+    );
+  }
 }
