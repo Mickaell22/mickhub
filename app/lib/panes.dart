@@ -126,6 +126,17 @@ Widget emptyState(String title, [String? detail, List<Widget> actions = const []
   ),
 );
 
+/// Aviso sobre un diff de un archivo UTF-16 mostrado como texto.
+Widget utf16Notice() => Container(
+  width: double.infinity,
+  padding: const EdgeInsets.symmetric(horizontal: Gh.sp, vertical: 4),
+  color: Gh.boxAlt,
+  child: Text(
+    'Archivo en UTF-16 (como los guarda SQL Server): se muestra como texto y se commitea entero, sin elegir bloques.',
+    style: TextStyle(fontSize: Gh.fontSizeSm, color: Gh.textSecondary),
+  ),
+);
+
 /// Barra fina sobre el diff con la ruta del archivo.
 Widget fileHeader(FileChange f) => Container(
   height: Gh.tabBarHeight,
@@ -203,6 +214,7 @@ class _ChangesPaneState extends State<ChangesPane> {
   List<Shelf> _shelves = [];
   MergeState _merge = MergeState.none;
   final _hunks = <int>{}; // bloques marcados para apartar en el archivo elegido
+  bool _diffReadOnly = false; // diff armado a mano (UTF-16): solo para ver, sin bloques
   String? _gitIdentity; // la de git (repo o global), si el repo no tiene cuenta
   bool _showShelves = true;
   // Cerrada por defecto (pedido del dueño: siempre salía desplegada); si se abre,
@@ -738,6 +750,16 @@ class _ChangesPaneState extends State<ChangesPane> {
     }
     try {
       var d = await fileDiff(widget.repo, f);
+      // UTF-16 (los .sql de SQL Server): git dice "binario"; se muestra como texto.
+      var readOnly = false;
+      if (parseDiff(d) == null && !isImagePath(f.path)) {
+        final text = await textDiffOfUtf16(
+          f.path,
+          f.status == FileStatus.added ? null : await blobAt(widget.repo, 'HEAD', f.oldPath ?? f.path),
+          f.status == FileStatus.deleted ? null : await File('${widget.repo}/${f.path}').readAsBytes(),
+        );
+        if (text != null) (d, readOnly) = (text, true);
+      }
       // Un archivo repartido muestra solo los bloques del grupo elegido.
       if (_groupsOf(f).length > 1) {
         final hg = _groups.hunkGroups(f.path, d);
@@ -749,7 +771,10 @@ class _ChangesPaneState extends State<ChangesPane> {
             d;
       }
       if (mounted && _selected == f.path) {
-        setState(() => _diff = d);
+        setState(() {
+          _diff = d;
+          _diffReadOnly = readOnly;
+        });
         widget.onFocusFile(f.status == FileStatus.deleted ? null : (f.path, _focusLine(f, d)));
       }
     } on GitException catch (e) {
@@ -1710,13 +1735,14 @@ class _ChangesPaneState extends State<ChangesPane> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           fileHeader(f),
-          if (f.status == FileStatus.modified && RegExp('^@@', multiLine: true).allMatches(d).length > 1) _hunkBar(f, d),
+          if (_diffReadOnly) utf16Notice(),
+          if (!_diffReadOnly && f.status == FileStatus.modified && RegExp('^@@', multiLine: true).allMatches(d).length > 1) _hunkBar(f, d),
           Expanded(
             child: DiffView(
               d,
               path: f.path,
-              selectedHunks: f.status == FileStatus.modified ? _hunks : null,
-              onToggleHunk: f.status == FileStatus.modified
+              selectedHunks: !_diffReadOnly && f.status == FileStatus.modified ? _hunks : null,
+              onToggleHunk: !_diffReadOnly && f.status == FileStatus.modified
                   ? (h) => setState(() => _hunks.contains(h) ? _hunks.remove(h) : _hunks.add(h))
                   : null,
             ),
@@ -2192,7 +2218,17 @@ class _HistoryPaneState extends State<HistoryPane> {
       _file = f;
       _diff = null;
     });
-    final d = await commitFileDiff(widget.repo, _selected!.hash, f);
+    var d = await commitFileDiff(widget.repo, _selected!.hash, f);
+    if (parseDiff(d) == null && !isImagePath(f.path)) {
+      final hash = _selected!.hash;
+      d =
+          await textDiffOfUtf16(
+            f.path,
+            f.status == FileStatus.added ? null : await blobAt(widget.repo, '$hash^', f.oldPath ?? f.path),
+            f.status == FileStatus.deleted ? null : await blobAt(widget.repo, hash, f.path),
+          ) ??
+          d;
+    }
     if (mounted && _file == f) setState(() => _diff = d);
   }
 

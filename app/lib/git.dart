@@ -116,6 +116,59 @@ const _cp1252 = [
   0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0x017E, 0x0178,
 ];
 
+/// Texto de un archivo en UTF-16, como guarda los `.sql` el SQL Server
+/// Management Studio (pedido del dueño: en el repo de la base del trabajo se
+/// veían "binarios"). git los trata como binarios por los bytes en cero. null si
+/// [bytes] no es UTF-16: con BOM (FF FE / FE FF) o, sin BOM, con un cero en cada
+/// byte impar (LE) o par (BE), como el texto en ASCII.
+String? decodeUtf16(List<int> bytes) {
+  if (bytes.isEmpty) return '';
+  var le = true, start = 0;
+  if (bytes.length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+    start = 2;
+  } else if (bytes.length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
+    (le, start) = (false, 2);
+  } else {
+    final n = bytes.length < 4000 ? bytes.length ~/ 2 * 2 : 4000;
+    if (n < 4) return null;
+    var odd = 0, even = 0;
+    for (var i = 0; i < n; i++) {
+      if (bytes[i] == 0) i.isOdd ? odd++ : even++;
+    }
+    if (odd >= n * .4 && even == 0) {
+      le = true;
+    } else if (even >= n * .4 && odd == 0) {
+      le = false;
+    } else {
+      return null;
+    }
+  }
+  if ((bytes.length - start).isOdd) return null;
+  return String.fromCharCodes([
+    for (var i = start; i + 1 < bytes.length; i += 2) le ? bytes[i] | bytes[i + 1] << 8 : bytes[i] << 8 | bytes[i + 1],
+  ]);
+}
+
+/// Diff de texto de un archivo UTF-16 entre [before] y [after] (null = no
+/// existe en ese lado), o null si alguno no es UTF-16. **Solo para mostrar**: no
+/// calza con los bytes del archivo, así que no se puede aplicar como parche
+/// (commit parcial, apartar o descartar bloques van con el archivo entero).
+Future<String?> textDiffOfUtf16(String path, List<int>? before, List<int>? after) async {
+  final a = before == null ? '' : decodeUtf16(before), b = after == null ? '' : decodeUtf16(after);
+  if (a == null || b == null) return null;
+  final tmp = await Directory.systemTemp.createTemp('mickhub_utf16');
+  try {
+    final fa = File('${tmp.path}/antes'), fb = File('${tmp.path}/despues');
+    await fa.writeAsString(a);
+    await fb.writeAsString(b);
+    final d = await git(['diff', '--no-index', '--no-color', '--', fa.path, fb.path], okCodes: {0, 1});
+    final hunks = d.indexOf('\n@@');
+    return 'diff --git a/$path b/$path\n--- a/$path\n+++ b/$path\n${hunks < 0 ? '' : d.substring(hunks + 1)}';
+  } finally {
+    await tmp.delete(recursive: true);
+  }
+}
+
 /// Contenido de [path] en la versión [rev] (`HEAD`, un hash, `<hash>^`...), en
 /// bytes crudos: [git] decodifica como texto y rompería una imagen. Null si en
 /// esa versión el archivo no existe.

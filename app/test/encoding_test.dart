@@ -72,4 +72,23 @@ void main() {
     await unshelve(r, (await shelves(r)).single);
     expect(f.readAsBytesSync(), enc(again));
   });
+
+  test('UTF-16 (los .sql de SQL Server): se lee como texto y se arma su diff para mostrar', () async {
+    List<int> le(String t, {bool bom = true}) => [if (bom) ...[0xFF, 0xFE], for (final u in t.codeUnits) ...[u & 0xFF, u >> 8]];
+    List<int> be(String t) => [0xFE, 0xFF, for (final u in t.codeUnits) ...[u >> 8, u & 0xFF]];
+    expect(decodeUtf16(le('SELECT ñ;\r\n')), 'SELECT ñ;\r\n');
+    expect(decodeUtf16(be('SELECT 1;')), 'SELECT 1;');
+    expect(decodeUtf16(le('SELECT 1; -- sin BOM', bom: false)), 'SELECT 1; -- sin BOM');
+    // Un binario de verdad (cabecera de PNG) no es UTF-16.
+    expect(decodeUtf16([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, 0x49, 0x48]), isNull);
+    expect(decodeUtf16(utf8.encode('texto común')), isNull);
+
+    final d = await textDiffOfUtf16('[Reportes].[pa_X].sql', le('SELECT 1;\r\nSELECT 2;\r\n'), le('SELECT 1;\r\nSELECT 3;\r\n'));
+    final lines = parseDiff(d!)!;
+    expect(lines.where((l) => l.kind == LineKind.delete).map((l) => l.text.trim()), ['SELECT 2;']);
+    expect(lines.where((l) => l.kind == LineKind.add).map((l) => l.text.trim()), ['SELECT 3;']);
+    // Archivo nuevo: todo agregado. Si un lado no es UTF-16, no se arma nada.
+    expect(parseDiff((await textDiffOfUtf16('n.sql', null, le('A\nB\n')))!)!.where((l) => l.kind == LineKind.add).length, 2);
+    expect(await textDiffOfUtf16('x.bin', [1, 2, 3], le('A')), isNull);
+  });
 }
