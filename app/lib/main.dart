@@ -2234,6 +2234,24 @@ class _FilterList extends StatefulWidget {
 }
 
 class _FilterListState extends State<_FilterList> {
+  // A mano y no con `autofocus`: ese no hace nada si algo ya tiene el foco, y
+  // recién abierta la app lo tiene el Shell (se escribía y no filtraba).
+  final _focus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focus.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
   @override
   void didUpdateWidget(_FilterList old) {
     super.didUpdateWidget(old);
@@ -2293,7 +2311,7 @@ class _FilterListState extends State<_FilterList> {
             children: [
               Expanded(
                 child: TextField(
-                  autofocus: true,
+                  focusNode: _focus,
                   style: const TextStyle(fontSize: Gh.fontSize),
                   decoration: InputDecoration(hintText: widget.hint, prefixIcon: const Icon(Icons.search, size: 16)),
                   onChanged: (v) => setState(() => _q = v),
@@ -2343,7 +2361,7 @@ class _FilterListState extends State<_FilterList> {
             child: shown.isEmpty
                 ? Padding(
                     padding: const EdgeInsets.all(Gh.sp),
-                    child: Text(widget.emptyText, style: TextStyle(color: Gh.textSecondary)),
+                    child: Text(searching ? 'Nada coincide con "$_q".' : widget.emptyText, style: TextStyle(color: Gh.textSecondary)),
                   )
                 : ListView.builder(
                     itemCount: rows.length,
