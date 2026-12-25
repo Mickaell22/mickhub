@@ -37,3 +37,12 @@ bool onlyMovesChanges(String command) {
 
 /// Hay alguna parte que mueve cambios (aunque el comando haga más cosas).
 bool mixesMoves(String command) => movesChanges.hasMatch(command.replaceAll(_quoted, 'Q'));
+
+/// Nombre que pone `ChangeGroups.sessionGroup` mientras Claude no elige uno.
+final autoGroupName = RegExp(r'^Sesión [0-9a-zA-Z-]{1,4}( \(\d+\))?$');
+
+/// Nombres que no dicen de qué es el grupo: `mickhub grupo` los rechaza.
+bool vagueGroupName(String name) => RegExp(
+  r'^(sesi[oó]n\b.*|(mis |los |varios )?(cambios?|arreglos?|ajustes?)( varios)?|varios|tareas?|trabajo|wip|fix(es)?|temp(oral)?|test|prueba|claude|grupo.{0,3}|.{1,3})$',
+  caseSensitive: false,
+).hasMatch(name.trim());

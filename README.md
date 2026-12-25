@@ -61,7 +61,7 @@ Una cuenta es una identidad (nombre y email con que firma) con su usuario de Git
 
 **Cambios que nunca se suben**
 <br/>
-El candado protege un archivo (o un grupo entero) para que no aparezca nunca para commit: los cambios que solo sirven para correr el proyecto en local. Si un pull trae ese archivo, avisa en vez de fallar callado.
+El candado protege un archivo (o un grupo entero) para que no aparezca nunca para commit: los cambios que solo sirven para correr el proyecto en local. Si un pull trae ese archivo, avisa en vez de fallar callado. Lo que no debe subir nadie se agrega a `.gitignore` con clic derecho.
 
 </td>
 </tr>
@@ -77,7 +77,7 @@ Los cambios se reparten por tarea, hasta por bloque dentro de un mismo archivo, 
 
 **Historial que se entiende**
 <br/>
-Búsqueda en todo el historial por mensaje, autor o hash; qué grupo trajo cada commit; "Continúa a… / Sigue en…" para los trabajos partidos en varios commits; y el resumen de la IA cuando el mensaje dice "ajustes".
+Búsqueda en todo el historial por mensaje, autor o hash; qué grupo trajo cada commit; "Continúa a… / Sigue en…" para los trabajos partidos en varios commits; y el resumen de la IA cuando el mensaje dice "ajustes". El último commit se corrige o se deshace mientras no esté subido. Las ramas se renombran, eliminan (con "Deshacer") y unen, y el pull request se abre en GitHub o Azure; en repos ajenos o del trabajo nunca toca las ramas del remoto.
 
 </td>
 </tr>
@@ -187,7 +187,7 @@ flowchart LR
 Para activarlo:
 
 1. Correr `api/` con las variables de [`api/.env.example`](./api/.env.example): **en local** (API y Postgres en este equipo, solo en `127.0.0.1`) o **en la nube** (Railway: un servicio con la carpeta `api/` y un Postgres). [`docs/INSTALACION.md`](./docs/INSTALACION.md) es una guía paso a paso para que Claude Code la instale en cualquiera de los dos modos.
-2. En el `settings.json` de MickHub, poner `apiUrl` (la URL de la API) y `apiToken` (el mismo `MICKHUB_API_TOKEN`). Vacíos, la pestaña no aparece.
+2. En MickHub, abrir la bienvenida (ícono de ayuda), poner la dirección de la API y el token (el mismo `MICKHUB_API_TOKEN`) y apretar "Probar y guardar". Vacíos, la pestaña no aparece.
 
 ## Claude Code por MickHub
 
@@ -197,7 +197,7 @@ Opcional. El comando `mickhub` (en `cli/`) le da a cada sesión de Claude Code s
 cd cli && dart pub get && dart compile exe bin/mickhub.dart -o ~/.local/bin/mickhub
 ```
 
-Luego, en `~/.claude/settings.json`, un hook `PreToolUse` y otro `PostToolUse` con `"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit"` y `"command": "mickhub hook"`. Con eso, en los repos de MickHub, `git commit` y `git push` directos quedan bloqueados y Claude usa `mickhub commit` / `mickhub push`; el push solo pasa en el turno en que se lo pides. Si un commit se llevaría un archivo solo en parte (sus otros bloques son de otra tarea), `mickhub commit` lo muestra y pide `--parcial`; `mickhub estado --json` da los grupos para scripts. `mickhub --help` lista el resto: `estado`, `mover`, `apartados`, `apartar`, `recuperar`, `protegidos`, `proteger` y `desproteger`, para ver y arreglar desde la terminal lo mismo que en la app.
+Luego, en `~/.claude/settings.json`, un hook `PreToolUse` y otro `PostToolUse` con `"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit"` y `"command": "mickhub hook"`. Con eso, en los repos de MickHub, `git commit` y `git push` directos quedan bloqueados y Claude usa `mickhub commit` / `mickhub push`; el push solo pasa en el turno en que se lo pides. Antes de editar, el hook también le exige ponerle nombre a su grupo de cambios (`mickhub grupo "<tarea>"`), para que no queden grupos genéricos. Si un commit se llevaría un archivo solo en parte (sus otros bloques son de otra tarea), `mickhub commit` lo muestra y pide `--parcial`; `mickhub estado --json` da los grupos para scripts. `mickhub --help` lista el resto: `estado`, `mover`, `apartados`, `apartar`, `recuperar`, `protegidos`, `proteger` y `desproteger`, para ver y arreglar desde la terminal lo mismo que en la app.
 
 ## Atajos
 
@@ -208,6 +208,7 @@ Luego, en `~/.claude/settings.json`, un hook `PreToolUse` y otro `PostToolUse` c
 | `Ctrl+Shift+N` | nueva rama | `Ctrl+Shift+F` | abrir la carpeta |
 | `Ctrl+1` `Ctrl+2` `Ctrl+3` | Cambios / Historial / Resúmenes | `Ctrl+Shift+A` | abrir en el editor, en el archivo elegido |
 | `Ctrl+,` | personalización | `` Ctrl+` `` | abrir en la terminal |
+| `Ctrl+Shift+G` | ver el repo en GitHub o Azure | `Ctrl+Alt+B` | ver la rama en GitHub o Azure |
 | `F5` | refrescar | `Ctrl+/` | todos los atajos |
 | `Esc` | volver a la vista vacía (soltar el archivo o commit abierto) | | |
 

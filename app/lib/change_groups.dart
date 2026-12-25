@@ -95,6 +95,15 @@ class ChangeGroups {
     }
   }
 
+  /// El commit [from] se corrigió y ahora es [to]: conserva sus grupos y suma los
+  /// de lo que se agregó.
+  void amendCommit(String from, String to, Map<String, List<String>> added) {
+    final old = commits.remove(from) ?? const <String, List<String>>{};
+    recordCommit(to, {
+      for (final g in {...old.keys, ...added.keys}) g: [...?old[g], ...?added[g]],
+    });
+  }
+
   void _relabelCommits(String from, String to) {
     for (final m in commits.values) {
       final moved = m.remove(from);
@@ -518,6 +527,29 @@ Future<Restored> unshelveGrouped(String repo, Shelf s) async {
     }
   });
   return r;
+}
+
+/// Deshace el último commit (ver [undoLastCommit]): sus archivos vuelven a los
+/// grupos con que se commitearon. Devuelve su mensaje (título, descripción) para
+/// ponerlo otra vez en el campo del commit, como GitHub Desktop; null si era un merge.
+Future<(String, String)?> undoCommitGrouped(String repo) async {
+  final hash = (await git(['rev-parse', 'HEAD'], cwd: repo)).trim();
+  final message = (await git(['log', '-1', '--format=%B'], cwd: repo)).trim().split('\n');
+  final merge = await isMergeCommit(repo, hash);
+  final before = {for (final f in await status(repo)) f.path};
+  await undoLastCommit(repo);
+  final back = {for (final f in await status(repo)) f.path}.difference(before);
+  await ChangeGroups.update(repo, (g) {
+    for (final MapEntry(key: group, value: paths) in (g.commits.remove(hash) ?? const <String, List<String>>{}).entries) {
+      final mine = paths.where(back.contains);
+      if (mine.isEmpty) continue;
+      if (!g.names.contains(group)) g.names = [...g.names, group];
+      for (final p in mine) {
+        g.moveFile(p, group);
+      }
+    }
+  });
+  return merge ? null : (message.first, message.skip(1).join('\n').trim());
 }
 
 /// Pone grupos.json al día con git: asigna lo nuevo al grupo activo

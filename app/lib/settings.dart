@@ -84,6 +84,9 @@ class Settings extends ChangeNotifier {
   String scene = 'diaria';
   String pet = 'gato';
 
+  /// Ya vio la bienvenida (`welcome.dart`); se reabre con el ícono de ayuda.
+  bool welcomed = false;
+
   File? _file;
 
   /// Ruta del JSON de ajustes. Se puede editar desde fuera (por ejemplo Claude
@@ -130,6 +133,7 @@ class Settings extends ChangeNotifier {
     decor = j['decor'] ?? true;
     scene = j['scene'] ?? 'diaria';
     pet = j['pet'] ?? 'gato';
+    welcomed = j['welcomed'] ?? false;
   }
 
   Future<void> update(void Function(Settings) change) async {
@@ -163,6 +167,7 @@ class Settings extends ChangeNotifier {
         'decor': decor,
         'scene': scene,
         'pet': pet,
+        'welcomed': welcomed,
       }),
     );
   }

@@ -158,6 +158,16 @@ Account? accountFor(String? remoteUrl, List<Account> accounts, {String? override
   return null;
 }
 
+/// Si el repo del remoto es claramente del usuario: GitHub, con él de dueño, y
+/// una cuenta personal. Una cuenta con organizaciones de Azure es del trabajo, y
+/// ante la duda (sin cuenta, otro dueño) es ajeno. Decide si MickHub puede
+/// renombrar o borrar ramas EN EL REMOTO; en los demás solo toca la copia local.
+bool ownsRemote(String? remoteUrl, Account? account) {
+  final r = remoteUrl == null ? null : parseRemote(remoteUrl), user = account?.githubUser;
+  if (r == null || !r.isGithub || user == null || user.isEmpty || account!.azureOrgs.isNotEmpty) return false;
+  return r.owner?.toLowerCase() == user.toLowerCase();
+}
+
 // --- Estado de las sesiones -------------------------------------------------------
 
 enum SessionState { ok, expired, missing, error }
@@ -554,15 +564,61 @@ String _apiMessage(String body) {
   }
 }
 
-/// Página web de un commit en GitHub o Azure DevOps, según el remoto.
-String? commitWebUrl(String? remoteUrl, String hash) {
+/// Dónde se ve un remoto en el navegador: "GitHub" o "Azure DevOps"; null si
+/// MickHub no sabe armar sus links.
+String? webName(String? remoteUrl) => repoWebUrl(remoteUrl) == null ? null : (parseRemote(remoteUrl!)!.isGithub ? 'GitHub' : 'Azure DevOps');
+
+/// Página web del repo en GitHub o Azure DevOps, según el remoto.
+String? repoWebUrl(String? remoteUrl) {
   final r = remoteUrl == null ? null : parseRemote(remoteUrl);
   if (r == null) return null;
   final seg = [for (final s in r.segments) s.endsWith('.git') ? s.substring(0, s.length - 4) : s];
-  if (r.isGithub && seg.length >= 2) return 'https://github.com/${seg[0]}/${seg[1]}/commit/$hash';
-  if (r.host == 'dev.azure.com' && seg.length >= 4) return 'https://dev.azure.com/${seg[0]}/${seg[1]}/_git/${seg[3]}/commit/$hash';
-  if (r.host.endsWith('.visualstudio.com') && seg.length >= 3) {
-    return 'https://${r.host}/${seg[0]}/_git/${seg[2]}/commit/$hash';
-  }
+  // Uri.parse escapa espacios y tildes, y deja como está lo ya escapado (ssh).
+  String at(String host, Iterable<String> path) => Uri.parse('https://$host/${path.join('/')}').toString();
+  if (r.isGithub && seg.length >= 2) return at('github.com', seg.take(2));
+  if (r.host == 'ssh.dev.azure.com' && seg.length >= 4) return at('dev.azure.com', [seg[1], seg[2], '_git', seg[3]]);
+  // Todo hasta `_git/<repo>`: el proyecto falta en la URL si se llama igual que el repo.
+  final g = seg.indexOf('_git');
+  if ((r.host == 'dev.azure.com' || r.host.endsWith('.visualstudio.com')) && g >= 0 && g + 1 < seg.length) return at(r.host, seg.take(g + 2));
   return null;
 }
+
+String? commitWebUrl(String? remoteUrl, String hash) {
+  final base = repoWebUrl(remoteUrl);
+  return base == null ? null : '$base/commit/$hash';
+}
+
+/// Página de una rama ([branch] sin el `origin/`).
+String? branchWebUrl(String? remoteUrl, String branch) {
+  final base = repoWebUrl(remoteUrl);
+  if (base == null) return null;
+  return webName(remoteUrl) == 'GitHub' ? '$base/tree/${_escapePath(branch)}' : '$base?version=GB${Uri.encodeComponent(branch)}';
+}
+
+/// Página para crear el pull request de [branch] hacia [base]. En GitHub, si ya
+/// hay uno abierto, esa misma página lo muestra.
+String? newPullRequestUrl(String? remoteUrl, String branch, String base) {
+  final repo = repoWebUrl(remoteUrl);
+  if (repo == null) return null;
+  return webName(remoteUrl) == 'GitHub'
+      ? '$repo/compare/${_escapePath(base)}...${_escapePath(branch)}?expand=1'
+      : '$repo/pullrequestcreate?sourceRef=${Uri.encodeComponent(branch)}&targetRef=${Uri.encodeComponent(base)}';
+}
+
+/// Lista de pull requests del repo.
+String? pullRequestsUrl(String? remoteUrl) {
+  final repo = repoWebUrl(remoteUrl);
+  return repo == null ? null : '$repo/${webName(remoteUrl) == 'GitHub' ? 'pulls' : 'pullrequests'}';
+}
+
+/// Página de un archivo en un commit, en una rama o, sin ninguno, en la rama
+/// por defecto del repo.
+String? fileWebUrl(String? remoteUrl, String path, {String? branch, String? commit}) {
+  final base = repoWebUrl(remoteUrl);
+  if (base == null) return null;
+  if (webName(remoteUrl) == 'GitHub') return '$base/blob/${_escapePath(commit ?? branch ?? 'HEAD')}/${_escapePath(path)}';
+  final version = commit != null ? '&version=GC$commit' : (branch != null ? '&version=GB${Uri.encodeComponent(branch)}' : '');
+  return '$base?path=${Uri.encodeComponent('/$path')}$version';
+}
+
+String _escapePath(String p) => p.split('/').map(Uri.encodeComponent).join('/');

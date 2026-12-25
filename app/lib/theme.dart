@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'git.dart';
@@ -162,6 +164,7 @@ ThemeData ghTheme() {
       filled: true,
       fillColor: Gh.box,
       hintStyle: TextStyle(color: Gh.textSecondary, fontSize: Gh.fontSize),
+      labelStyle: TextStyle(color: Gh.textSecondary, fontSize: Gh.fontSize),
       contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
       border: OutlineInputBorder(
         borderSide: BorderSide(color: Gh.border),
@@ -204,11 +207,20 @@ ThemeData ghTheme() {
       backgroundColor: Gh.bg,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Gh.radius), side: Gh.divider),
     ),
+    snackBarTheme: SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: Gh.boxAlt,
+      actionTextColor: Gh.link,
+      contentTextStyle: TextStyle(fontSize: Gh.fontSize, color: Gh.text),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Gh.radius), side: Gh.divider),
+    ),
     popupMenuTheme: PopupMenuThemeData(
       color: Gh.boxAlt,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Gh.radius), side: Gh.divider),
     ),
+    // Con espera, para que no salte al pasar de largo (ver [Hint]).
     tooltipTheme: TooltipThemeData(
+      waitDuration: const Duration(milliseconds: 500),
       textStyle: TextStyle(fontSize: Gh.fontSizeSm, color: Gh.text),
       decoration: BoxDecoration(color: Gh.box),
     ),
@@ -267,9 +279,12 @@ PopupMenuItem<T> menuItem<T>(T value, IconData icon, String text, {bool danger =
       children: [
         Icon(icon, size: 16, color: danger ? Gh.deleted : Gh.textSecondary),
         const SizedBox(width: Gh.sp),
-        Text(
-          text,
-          style: TextStyle(fontSize: Gh.fontSize, fontWeight: FontWeight.normal, color: color),
+        // Flexible: un texto más largo que el menú baja de línea en vez de cortarse.
+        Flexible(
+          child: Text(
+            text,
+            style: TextStyle(fontSize: Gh.fontSize, fontWeight: FontWeight.normal, color: color),
+          ),
         ),
       ],
     ),
@@ -280,3 +295,22 @@ PopupMenuItem<T> menuItem<T>(T value, IconData icon, String text, {bool danger =
 /// animación de cierre: si se libera al instante, el campo todavía lo usa y
 /// Flutter falla con `'_dependents.isEmpty'` (pantalla roja).
 void disposeAfterDialog(ChangeNotifier c) => Future.delayed(const Duration(seconds: 1), c.dispose);
+
+/// [Tooltip] que se va apenas el mouse sale de [child]. El de Flutter se queda si
+/// el mouse pasa por encima del globito, y como sale sobre lo que hay debajo se
+/// tragaba el primer clic (el campo Resumen, la primera fila de un grupo);
+/// `ignorePointer` no lo evita (Flutter 3.41).
+class Hint extends StatelessWidget {
+  const Hint({super.key, required this.message, this.waitDuration, required this.child});
+  final String message;
+  final Duration? waitDuration;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+    message: message,
+    waitDuration: waitDuration,
+    // En un microtask: si entra al globito, Flutter lo vuelve a mostrar justo después.
+    child: MouseRegion(onExit: (_) => scheduleMicrotask(Tooltip.dismissAllToolTips), child: child),
+  );
+}

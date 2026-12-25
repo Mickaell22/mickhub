@@ -7,6 +7,25 @@ class GitException implements Exception {
   final List<String> args;
   final String message;
 
+  /// Lo que ve el usuario: los rechazos comunes en español y qué hacer; el
+  /// resto, tal cual lo dice git pero sin sus líneas `hint:` (consejos de terminal).
+  String get friendly {
+    if (message.contains('would be overwritten by revert') || message.contains('would be overwritten by cherry-pick')) {
+      return 'Tienes cambios sin commitear en los mismos archivos. Commitéalos o apártalos y vuelve a intentar.';
+    }
+    if (message.contains('You do not have the initial commit yet')) return 'Este repo todavía no tiene commits: haz el primero y después podrás apartar.';
+    if (message.contains('is a merge but no -m option')) return 'Es un commit de merge: MickHub no lo puede revertir.';
+    if (message.contains('is not a valid branch name')) return 'Ese nombre no sirve para una rama. Prueba con letras, números y guiones, por ejemplo "arreglo-login".';
+    if (RegExp(r"a branch named '(.+)' already exists").firstMatch(message) case final m?) return 'Ya existe una rama "${m[1]}".';
+    if (message.contains('(fetch first)') || message.contains('(non-fast-forward)')) return 'En el remoto hay commits que no tienes. Haz pull y vuelve a subir.';
+    if (message.contains('stale info')) return 'En el remoto hay commits que no tienes en esa rama. Haz fetch y míralos antes; no se cambió nada.';
+    if (message.contains('Could not reset index file')) return 'Tienes cambios sin commitear en los mismos archivos. Apártalos y vuelve a intentar; no se tocó nada.';
+    if (message.contains('used by worktree') || message.contains('checked out at')) return 'Esa rama está abierta en otra carpeta (worktree) de este repo.';
+    if (message.contains('would make\nit empty')) return 'Con eso el commit quedaría vacío. Usa "Deshacer este commit" en el Historial.';
+    final own = message.split('\n').where((l) => !l.startsWith('hint:')).join('\n').trim();
+    return own.isEmpty ? message : own;
+  }
+
   @override
   String toString() => 'git ${args.join(' ')}: $message';
 }
@@ -19,6 +38,9 @@ class GitException implements Exception {
 // Los mensajes de git van siempre en inglés (`LANGUAGE=C`): MickHub reconoce
 // errores por su texto (pull bloqueado, sesión vencida, conflictos) y con git en
 // español no los detectaba. Solo cambia los mensajes, no las rutas ni el contenido.
+// Las rutas son siempre rutas, nunca comodines (`GIT_LITERAL_PATHSPECS`): git leía
+// `[R].sql` también como `R.sql` y un commit de uno se llevaba el otro. Y salen
+// tal cual (`core.quotePath`), no como "a\303\261o.sql".
 Future<String> git(
   List<String> args, {
   String? cwd,
@@ -26,7 +48,12 @@ Future<String> git(
   Set<int> okCodes = const {0},
   Map<String, String> env = const {},
 }) async {
-  final p = await Process.start('git', args, workingDirectory: cwd, environment: {'GIT_TERMINAL_PROMPT': '0', 'LANGUAGE': 'C', ...env});
+  final p = await Process.start(
+    'git',
+    ['-c', 'core.quotePath=false', ...args],
+    workingDirectory: cwd,
+    environment: {'GIT_TERMINAL_PROMPT': '0', 'LANGUAGE': 'C', 'GIT_LITERAL_PATHSPECS': '1', ...env},
+  );
   final out = p.stdout.fold(BytesBuilder(copy: false), (b, d) => b..add(d)).then((b) => decodeGit(b.takeBytes()));
   final err = p.stderr.transform(const Utf8Decoder(allowMalformed: true)).join();
   if (stdin != null) p.stdin.add(encodeGit(stdin));
@@ -268,7 +295,17 @@ Future<void> commit(
   String description, {
   List<String> identity = const [],
   Map<String, String> partial = const {},
+  bool amend = false,
 }) async {
+  // Uno ya subido no se corrige: haría falta un push forzado.
+  if (amend && !(await unpushedCommits(repo)).contains((await git(['rev-parse', 'HEAD'], cwd: repo)).trim())) {
+    throw GitException(['commit', '--amend'], 'Ese commit ya está en el remoto, no se puede corregir. Haz un commit nuevo.');
+  }
+  // Con un conflicto o un merge a medias no: entraban las marcas `<<<<<<<`, y el
+  // `reset` de abajo borraba el merge (quedaba como un commit cualquiera).
+  if (await mergeState(repo) != MergeState.none || (await unmergedFiles(repo)).isNotEmpty) {
+    throw GitException(['commit'], 'Hay un conflicto sin terminar: resuélvelo (aviso naranja en Cambios) y después haz el commit.');
+  }
   await git(['reset', '-q'], cwd: repo, okCodes: {0, 1, 128}); // 128: repo sin commits todavía
   if (paths.isNotEmpty) await git(['add', '-A', '--', ...paths], cwd: repo);
   for (final patch in partial.values) {
@@ -277,6 +314,7 @@ Future<void> commit(
   await git([
     ...identity,
     'commit',
+    if (amend) '--amend',
     '-m',
     summary,
     if (description.trim().isNotEmpty) ...['-m', description.trim()],
@@ -288,6 +326,9 @@ class BranchState {
   final String name;
   final String? upstream;
   final int ahead, behind;
+
+  /// Nombre de la rama en el remoto (`origin/x` -> `x`); null si no se publicó.
+  String? get remoteName => upstream?.substring(upstream!.indexOf('/') + 1);
 }
 
 /// Rama y cantidad de archivos cambiados, en una sola llamada a git. Es lo que
@@ -555,9 +596,61 @@ List<String> parseExcludeBlock(String content) {
   if (i < 0) return [];
   return [
     for (final l in lines.skip(i + 1))
-      if (l.startsWith('/')) l.substring(1),
+      if (l.startsWith('/')) _unescapeIgnore(l.substring(1)),
   ];
 }
+
+/// [path] como patrón de `exclude`: sin escapar, `[Local].sql` es un comodín y
+/// el archivo "protegido" seguía saliendo en Cambios.
+String _escapeIgnore(String path) =>
+    path.replaceAllMapped(RegExp(r'[\\*?\[\]]'), (m) => '\\${m[0]}').replaceFirstMapped(RegExp(r' +$'), (m) => r'\ ' * m[0]!.length);
+
+/// Lo que se puede poner en `.gitignore` para dejar de ver [paths] (archivos
+/// nuevos): los archivos, las carpetas que los contienen a todos (de la más
+/// cercana a la raíz) y, si comparten extensión, todos los de ese tipo.
+({List<String> files, List<String> folders, String? extension}) ignoreOptions(List<String> paths) {
+  final dirs = [for (final p in paths) p.split('/')..removeLast()];
+  var common = dirs.first;
+  for (final d in dirs.skip(1)) {
+    var n = 0;
+    while (n < common.length && n < d.length && common[n] == d[n]) {
+      n++;
+    }
+    common = common.sublist(0, n);
+  }
+  String? ext(String p) {
+    final name = p.split('/').last, dot = name.lastIndexOf('.');
+    return dot > 0 && dot < name.length - 1 ? name.substring(dot) : null;
+  }
+
+  final exts = paths.map(ext).toSet();
+  return (
+    files: [for (final p in paths) '/${_escapeIgnore(p)}'],
+    folders: [for (var n = common.length; n > 0; n--) '/${_escapeIgnore(common.sublist(0, n).join('/'))}/'],
+    extension: exts.length == 1 && exts.single != null ? '*${_escapeIgnore(exts.single!)}' : null,
+  );
+}
+
+/// Carpeta de un patrón de [ignoreOptions]: `/a/\[b\]/` -> `a/[b]/`.
+String ignoreFolderPath(String pattern) => _unescapeIgnore(pattern.substring(1));
+
+/// Agrega [patterns] al `.gitignore` de la raíz (lo crea si falta), sin repetir
+/// y con sus mismos saltos de línea. [paths] son los archivos que se ignoran: si
+/// alguno estaba en el stage se saca, porque git no ignora lo que ya sigue.
+Future<void> addToGitignore(String repo, List<String> patterns, List<String> paths) async {
+  final f = File('$repo/.gitignore');
+  final bytes = f.existsSync() ? await f.readAsBytes() : const <int>[];
+  final text = decodeGit(bytes), eol = text.contains('\r\n') ? '\r\n' : '\n';
+  final have = LineSplitter.split(text).toSet();
+  final add = patterns.where((p) => !have.contains(p)).toList();
+  if (add.isNotEmpty) {
+    // Se agrega al final, sin reescribir lo que hay (puede no ser UTF-8).
+    await f.writeAsString('${text.isEmpty || text.endsWith('\n') ? '' : eol}${add.join(eol)}$eol', mode: FileMode.append, flush: true);
+  }
+  await git(['reset', '-q', '--', ...paths], cwd: repo, okCodes: {0, 1, 128});
+}
+
+String _unescapeIgnore(String pattern) => pattern.replaceAllMapped(RegExp(r'\\(.)'), (m) => m[1]!);
 
 /// Agrega o quita [path] del bloque de MickHub, dejando el resto intacto.
 String editExcludeBlock(String content, String path, {required bool add}) {
@@ -569,19 +662,25 @@ String editExcludeBlock(String content, String path, {required bool add}) {
     lines.add(excludeMarker);
     i = lines.length - 1;
   }
-  final entry = '/$path';
-  final block = lines.sublist(i + 1).where((l) => l != entry).toList();
+  final entry = '/${_escapeIgnore(path)}';
+  final block = lines.sublist(i + 1).where((l) => l != entry && l != '/$path').toList();
   if (add) block.add(entry);
   return '${[...lines.sublist(0, i + 1), ...block].join('\n')}\n';
 }
 
 Future<List<Protected>> protectedFiles(String repo) async {
   final skip = [
-    for (final l in LineSplitter.split(await git(['ls-files', '-v'], cwd: repo)))
+    for (final l in (await git(['ls-files', '-v', '-z'], cwd: repo)).split('\x00'))
       if (l.startsWith('S ')) Protected(l.substring(2), tracked: true),
   ];
   final f = await _excludeFile(repo);
-  final excl = f.existsSync() ? parseExcludeBlock(await f.readAsString()) : <String>[];
+  final content = f.existsSync() ? await f.readAsString() : '';
+  final excl = parseExcludeBlock(content);
+  // Los que se protegieron antes de escapar los comodines no estaban protegidos.
+  final fixed = excl.fold(content, (c, p) => editExcludeBlock(c, p, add: true));
+  if (excl.any((p) => p != _escapeIgnore(p)) && !excl.every((p) => LineSplitter.split(content).contains('/${_escapeIgnore(p)}'))) {
+    await f.writeAsString(fixed);
+  }
   return [...skip, for (final p in excl) Protected(p, tracked: false)];
 }
 
@@ -729,6 +828,13 @@ Future<Restored> unshelve(String repo, Shelf s) async {
     var target = await _checkoutBytes(repo, w, p);
     final untracked = target == null && hasUntracked ? await _checkoutBytes(repo, '$w^3', p) : null;
     target ??= untracked;
+    // No está en disco ni en el apartado: solo vale si el apartado lo borró. Si
+    // tampoco existía antes, la ruta se leyó mal; mejor parar que darlo por
+    // recuperado y borrar el apartado (se perdió así un `año.md`).
+    if (now == null && target == null && await _checkoutBytes(repo, '$w^1', p) == null) {
+      conflicts.add(p);
+      continue;
+    }
     if (_sameBytes(now, target)) {
       skipped.add(p);
       continue;
@@ -812,9 +918,10 @@ Future<void> dropShelf(String repo, Shelf s) async {
 
 /// Archivos de un apartado (los nuevos incluidos). Sin detectar renombres: con
 /// ellos solo sale la ruta nueva y la vieja no se devolvería.
-Future<List<String>> shelfFiles(String repo, Shelf s) async => LineSplitter.split(
-  await git(['stash', 'show', '--name-only', '--no-renames', '--include-untracked', s.ref], cwd: repo, okCodes: {0, 1}),
-).toList();
+Future<List<String>> shelfFiles(String repo, Shelf s) async => [
+  for (final p in (await git(['stash', 'show', '--name-only', '-z', '--no-renames', '--include-untracked', s.ref], cwd: repo)).split('\x00'))
+    if (p.isNotEmpty) p,
+];
 
 // --- Ramas locales ------------------------------------------------------------
 
@@ -826,7 +933,100 @@ Future<List<String>> branchBases(String repo) async => [
 
 /// Crea una rama local desde [base] y se cambia a ella. Los cambios sin
 /// commitear viajan con ella (comportamiento normal de git).
-Future<void> createBranch(String repo, String name, String base) => git(['switch', '--no-track', '-c', name, base], cwd: repo);
+Future<void> createBranch(String repo, String name, String base) => git(['switch', '--no-track', '-c', branchName(name), base], cwd: repo);
+
+/// Lo que se escribió como nombre de rama, con guiones donde git no admite
+/// espacios ("arreglo del login" -> "arreglo-del-login"), como Desktop.
+String branchName(String typed) => typed.replaceAll(RegExp(r'[\s~^:?*\[\\]+'), '-').replaceAll(RegExp(r'^-+|-+$'), '');
+
+/// Ramas de todos por su nombre. No se renombran ni se eliminan desde MickHub,
+/// tampoco la que el remoto dice que es su principal.
+const _sharedNames = {'main', 'master', 'trunk', 'develop', 'development', 'dev', 'desarrollo', 'staging', 'qa', 'pruebas', 'release', 'production', 'produccion', 'producción'};
+bool isSharedBranch(String name, {String? remoteMain}) => _sharedNames.contains(name.toLowerCase()) || remoteMain == 'origin/$name';
+
+/// Commit de `origin/[name]`, o null si la rama no está publicada con su mismo
+/// nombre. A propósito no mira el upstream: una rama creada desde
+/// `origin/desarrollo` puede seguirla, y "borrarla en el remoto" borraría esa.
+Future<String?> publishedSha(String repo, String name) async {
+  final sha = (await git(['rev-parse', '-q', '--verify', 'refs/remotes/origin/$name'], cwd: repo, okCodes: {0, 1})).trim();
+  return sha.isEmpty ? null : sha;
+}
+
+/// Commits que solo están en la rama [name]: los que se irían al eliminarla.
+/// Con [alsoRemote], contando que se elimina también `origin/[name]`.
+Future<List<Commit>> onlyInBranch(String repo, String name, {bool alsoRemote = false}) async => parseLog(
+  await git([
+    'log',
+    '-n',
+    '100',
+    _logFormat,
+    'refs/heads/$name',
+    '--not',
+    '--exclude=$name',
+    '--branches',
+    if (alsoRemote) '--exclude=origin/$name',
+    '--remotes',
+  ], cwd: repo),
+);
+
+/// Renombra una rama. Con [remote] también en el remoto, todo o nada: sube la
+/// nueva y quita la vieja en un solo push atómico, y si falla deja el nombre de
+/// antes. Quien llama ya comprobó que el repo es suyo (`ownsRemote`).
+Future<void> renameBranch(String repo, String from, String to, {bool remote = false, Map<String, String> env = const {}}) async {
+  to = branchName(to);
+  final sha = remote ? await publishedSha(repo, from) : null;
+  await git(['branch', '-m', from, to], cwd: repo);
+  if (sha == null) return;
+  try {
+    await git([
+      'push',
+      '--atomic',
+      '-u',
+      '--force-with-lease=refs/heads/$from:$sha',
+      'origin',
+      'refs/heads/$to:refs/heads/$to',
+      ':refs/heads/$from',
+    ], cwd: repo, env: env);
+  } on GitException {
+    await git(['branch', '-m', to, from], cwd: repo);
+    rethrow;
+  }
+}
+
+/// Prefijo de los respaldos de ramas eliminadas.
+const branchBackupPrefix = 'refs/mickhub/ramas';
+
+/// Elimina la rama local [name] (con [remote], primero la del remoto y solo si
+/// sigue donde la vimos). Devuelve su commit para [restoreBranch]; además queda
+/// en [branchBackupPrefix] (las últimas 50), así git nunca limpia sus commits.
+Future<String> deleteBranch(String repo, String name, {bool remote = false, Map<String, String> env = const {}}) async {
+  final sha = (await git(['rev-parse', '--verify', 'refs/heads/$name'], cwd: repo)).trim();
+  await git(['update-ref', '$branchBackupPrefix/${DateTime.now().millisecondsSinceEpoch}/$name', sha], cwd: repo);
+  final old = LineSplitter.split(await git(['for-each-ref', '--sort=-refname', '--format=%(refname)', branchBackupPrefix], cwd: repo)).skip(50);
+  for (final ref in old) {
+    await git(['update-ref', '-d', ref], cwd: repo);
+  }
+  if (remote) {
+    if (await publishedSha(repo, name) case final there?) {
+      await git(['push', '--force-with-lease=refs/heads/$name:$there', 'origin', ':refs/heads/$name'], cwd: repo, env: env);
+    }
+  }
+  await git(['branch', '-D', name], cwd: repo);
+  return sha;
+}
+
+/// Vuelve a crear una rama eliminada; si sigue en el remoto, enlazada con él.
+Future<void> restoreBranch(String repo, String name, String sha) async {
+  await git(['branch', '--no-track', name, sha], cwd: repo);
+  if (await publishedSha(repo, name) != null) await git(['branch', '-u', 'origin/$name', name], cwd: repo);
+}
+
+/// Cuántos commits de [ref] no tiene la rama actual.
+Future<int> commitsToMerge(String repo, String ref) async => int.parse((await git(['rev-list', '--count', 'HEAD..$ref'], cwd: repo)).trim());
+
+/// Trae [ref] a la rama actual con merge. [autostash] como en [pull].
+Future<void> mergeBranch(String repo, String ref, {List<String> identity = const [], bool autostash = false}) =>
+    git([...identity, 'merge', '--ff', '--no-edit', if (autostash) '--autostash', ref], cwd: repo);
 
 /// Identidad con la que git firmaría en [repo] sin cuenta de MickHub (config del
 /// repo o global): `Nombre <email>`, o null si no hay.
@@ -840,8 +1040,6 @@ Future<String?> gitIdentity(String repo) async {
 Future<void> revertCommit(String repo, String hash, {List<String> identity = const []}) =>
     git([...identity, 'revert', '--no-edit', hash], cwd: repo);
 
-/// Deshace el último commit sin perder sus cambios: vuelven a Cambios. Solo
-/// tiene sentido si todavía no se subió.
 /// Commits de HEAD que no están en ningún remoto (sin subir); sirve también sin upstream.
 Future<Set<String>> unpushedCommits(String repo) async {
   try {
@@ -851,14 +1049,33 @@ Future<Set<String>> unpushedCommits(String repo) async {
   }
 }
 
-Future<void> undoLastCommit(String repo) => git(['reset', '--soft', 'HEAD~1'], cwd: repo);
+Future<bool> isMergeCommit(String repo, String hash) async =>
+    (await git(['rev-parse', '-q', '--verify', '$hash^2'], cwd: repo, okCodes: {0, 1})).trim().isNotEmpty;
+
+/// Deshace el último commit sin perder sus cambios: vuelven a Cambios. Solo
+/// tiene sentido si todavía no se subió. Un merge vuelve a como estaba antes de
+/// traer: con `--soft`, lo de los demás quedaba en Cambios como si fuera propio.
+/// `--keep` conserva lo que hay sin commitear, y si choca no toca nada.
+Future<void> undoLastCommit(String repo) async {
+  if (await mergeState(repo) != MergeState.none) {
+    throw GitException(['reset'], 'Hay un conflicto sin terminar: resuélvelo primero en Cambios.');
+  }
+  await git(await isMergeCommit(repo, 'HEAD') ? ['reset', '--keep', 'HEAD^1'] : ['reset', '--soft', 'HEAD~1'], cwd: repo);
+}
 
 // --- Conflictos -----------------------------------------------------------------
 
 /// `stash`: un pull que apartó los cambios sin commitear (`--autostash`) y al
 /// volver a ponerlos chocaron con lo que llegó. No hay merge a medias: solo
 /// archivos en conflicto, y la copia de los cambios sigue en el apartado.
-enum MergeState { none, merge, rebase, stash }
+/// `revert`: revertir un commit chocó con los que vinieron después.
+enum MergeState { none, merge, rebase, stash, revert }
+
+/// Archivos en conflicto.
+Future<List<String>> unmergedFiles(String repo) async => [
+  for (final p in (await git(['diff', '--name-only', '--diff-filter=U', '-z'], cwd: repo)).split('\x00'))
+    if (p.isNotEmpty) p,
+];
 
 /// Si el repo quedó a mitad de un merge o un rebase (típico de un pull con conflictos).
 Future<MergeState> mergeState(String repo) async {
@@ -870,9 +1087,9 @@ Future<MergeState> mergeState(String repo) async {
 
   if (await exists('MERGE_HEAD')) return MergeState.merge;
   if (await exists('rebase-merge') || await exists('rebase-apply')) return MergeState.rebase;
-  // Conflictos sin merge ni revert a medias: vienen de volver a poner un apartado.
-  final unmerged = (await git(['diff', '--name-only', '--diff-filter=U'], cwd: repo)).trim();
-  if (unmerged.isNotEmpty && !await exists('REVERT_HEAD') && !await exists('CHERRY_PICK_HEAD')) return MergeState.stash;
+  if (await exists('REVERT_HEAD')) return MergeState.revert;
+  // Conflictos sin nada a medias: vienen de volver a poner un apartado.
+  if ((await unmergedFiles(repo)).isNotEmpty && !await exists('CHERRY_PICK_HEAD')) return MergeState.stash;
   return MergeState.none;
 }
 
@@ -882,14 +1099,27 @@ Future<MergeState> mergeState(String repo) async {
 /// de [state].
 Future<void> resolveWith(String repo, String path, {required bool mine, required MergeState state}) async {
   final ours = state == MergeState.rebase || state == MergeState.stash ? !mine : mine;
-  await git(['checkout', ours ? '--ours' : '--theirs', '--', path], cwd: repo);
+  try {
+    await git(['checkout', ours ? '--ours' : '--theirs', '--', path], cwd: repo);
+  } on GitException catch (e) {
+    if (!RegExp('does not have (our|their) version').hasMatch(e.message)) rethrow;
+    await git(['rm', '-q', '--', path], cwd: repo); // esa versión es la que lo borró
+    return;
+  }
   await git(['add', '--', path], cwd: repo);
 }
 
 /// Marca como resuelto un archivo que el usuario ya corrigió a mano.
 Future<void> markResolved(String repo, String path) => git(['add', '--', path], cwd: repo);
 
-Future<void> abortMerge(String repo, MergeState state) => git([state == MergeState.rebase ? 'rebase' : 'merge', '--abort'], cwd: repo);
+Future<void> abortMerge(String repo, MergeState state) => git([
+  switch (state) {
+    MergeState.rebase => 'rebase',
+    MergeState.revert => 'revert',
+    _ => 'merge',
+  },
+  '--abort',
+], cwd: repo);
 
 /// Termina el merge (commit con el mensaje que propone git) o sigue el rebase.
 /// En [MergeState.stash] no hay nada que commitear: los cambios resueltos
@@ -899,6 +1129,10 @@ Future<void> finishMerge(String repo, MergeState state, {List<String> identity =
   switch (state) {
     case MergeState.rebase:
       await git([...identity, 'rebase', '--continue'], cwd: repo, env: {'GIT_EDITOR': 'true'});
+    case MergeState.revert:
+      // Si todo quedó como mi versión no hay nada que revertir: solo se cierra.
+      final empty = (await git(['diff', '--cached', '--name-only', 'HEAD'], cwd: repo)).trim().isEmpty;
+      await git([...identity, 'revert', empty ? '--quit' : '--continue'], cwd: repo, env: {'GIT_EDITOR': 'true'});
     case MergeState.stash:
       await git(['reset', '-q'], cwd: repo);
       final auto = (await shelves(repo)).where((s) => s.name == 'autostash').firstOrNull;
@@ -906,6 +1140,14 @@ Future<void> finishMerge(String repo, MergeState state, {List<String> identity =
     case MergeState.merge || MergeState.none:
       await git([...identity, 'commit', '--no-edit'], cwd: repo, env: {'GIT_EDITOR': 'true'});
   }
+}
+
+/// Tras resolver un archivo del [MergeState.stash]: si era el último, termina
+/// solo. Ese estado se deduce de los archivos en conflicto, así que con el último
+/// resuelto el aviso (y su botón) desaparecía y el apartado "autostash" quedaba
+/// para siempre en la lista.
+Future<void> settleStash(String repo, MergeState state) async {
+  if (state == MergeState.stash && (await unmergedFiles(repo)).isEmpty) await finishMerge(repo, state);
 }
 
 /// Pull como GitHub Desktop: con merge, salvo que el usuario haya configurado

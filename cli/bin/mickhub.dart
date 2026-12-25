@@ -312,8 +312,8 @@ Future<List<String>> _hiddenChanges(String repo, List<Protected> locked) async {
   final tracked = locked.where((p) => p.tracked).map((p) => p.path).toList();
   if (tracked.isEmpty) return const [];
   final index = {
-    for (final l in LineSplitter.split(await git(['ls-files', '-s', '--', ...tracked], cwd: repo)))
-      l.split('\t').last: l.split(' ')[1],
+    for (final l in (await git(['ls-files', '-s', '-z', '--', ...tracked], cwd: repo)).split('\x00'))
+      if (l.isNotEmpty) l.split('\t').last: l.split(' ')[1],
   };
   final out = <String>[];
   for (final p in tracked) {
@@ -327,10 +327,11 @@ Future<List<String>> _hiddenChanges(String repo, List<Protected> locked) async {
 Future<void> _name(String repo, String name) async {
   if (name.isEmpty) _fail('Uso: mickhub grupo <nombre>');
   if (_session.isEmpty) _fail('Falta CLAUDE_CODE_SESSION_ID: el grupo es de una sesión de Claude Code.');
+  if (vagueGroupName(name)) _fail('"$name" no dice de qué se trata. Pon la tarea en pocas palabras, por ejemplo "Login: arreglo de sesión".');
   final kept = await _locked(repo, (g, _) async {
     final old = g.sessions[_session];
     String? kept;
-    if (old != null && g.names.contains(old) && old != name && _autoName.hasMatch(old)) {
+    if (old != null && g.names.contains(old) && old != name && autoGroupName.hasMatch(old)) {
       // "Sesión xxxx" todavía sin nombre: se le pone (o se une al que ya existe).
       g.names.contains(name) ? g.merge(old, name) : g.rename(old, name);
     } else {
@@ -467,7 +468,7 @@ Future<void> _commit(String repo, List<String> rest) async {
     }); // el grupo viaja con el commit (Historial)
     g.committed([group], whole.map((f) => f.path), partial.keys, changed: still); // un grupo que quedó vacío sale de la lista
     // Un grupo que llegó al commit sin nombre toma el del commit.
-    if (opt == null && _autoName.hasMatch(group)) {
+    if (opt == null && autoGroupName.hasMatch(group)) {
       final title = messages.first.trim();
       var name = title.contains(': ') ? title.substring(title.indexOf(': ') + 2) : title;
       if (name.length > 40) name = '${name.substring(0, 39)}…';
@@ -724,6 +725,17 @@ Future<void> _hook() async {
     } else if (pushFlag.existsSync()) {
       pushFlag.deleteSync();
     }
+    // Un pedido nuevo suele ser otra tarea: sin este aviso todo seguía cayendo en
+    // el grupo anterior.
+    try {
+      final top = session.isEmpty ? null : await _toplevel(cwd);
+      final mine = top == null ? null : (await ChangeGroups.load(top)).sessions[session];
+      if (mine != null && !autoGroupName.hasMatch(mine)) {
+        stdout.writeln('MickHub: tu grupo aquí es "$mine". Si este pedido es otra tarea, antes de editar pasa a otro con `mickhub grupo "<tarea>"`.');
+      }
+    } catch (_) {
+      // solo es un aviso
+    }
     return;
   }
   // Recién aquí: recorrer la carpeta de repos no hace falta para el mensaje del
@@ -757,6 +769,18 @@ Future<void> _hook() async {
     }
   }
   if (session.isEmpty) return;
+  if (event == 'PreToolUse') {
+    final top = await _unnamed(repos, session, tool, toolInput, cwd);
+    if (top != null) {
+      stderr.writeln(
+        'Antes de seguir, ponle nombre a tu grupo de cambios en ${top.split(RegExp(r'[\\/]')).last} (el dueño no quiere grupos "Sesión xxxx"):\n'
+        '  mickhub -C "$top" grupo "<la tarea en pocas palabras>"\n'
+        '  mickhub -C "$top" descripcion "<qué y por qué>"\n'
+        'Después repite lo que ibas a hacer.',
+      );
+      exit(2);
+    }
+  }
 
   try {
     final String? path = _editTools.contains(tool) ? (toolInput['file_path'] ?? toolInput['notebook_path']) as String? : null;
@@ -799,8 +823,33 @@ Future<void> _hook() async {
   }
 }
 
-/// Nombre que pone [ChangeGroups.sessionGroup] mientras Claude no elige uno.
-final _autoName = RegExp(r'^Sesión [0-9a-zA-Z-]{1,4}( \(\d+\))?$');
+/// Repo donde la sesión tiene que nombrar su grupo antes de seguir, o null. Una
+/// edición lo exige siempre; un Bash, solo si ya dejó un grupo "Sesión xxxx" (de
+/// un Bash no se sabe de antemano si va a editar).
+// Tope de 3 por sesión: si `mickhub grupo` no pudiera correr, mejor un grupo sin
+// nombre que dejar a Claude trabado.
+Future<String?> _unnamed(Set<String> repos, String session, String tool, Map toolInput, String cwd) async {
+  try {
+    final path = _editTools.contains(tool) ? (toolInput['file_path'] ?? toolInput['notebook_path']) as String? : null;
+    final command = toolInput['command'] as String? ?? '';
+    if (path == null && (tool != 'Bash' || RegExp(r'\bmickhub\b.*\b(grupo|descripci[oó]n)\b').hasMatch(command) || onlyMovesChanges(command))) return null;
+    for (final d in path != null ? [File(path).parent.path] : _dirs(cwd, command)) {
+      final top = await _toplevel(d);
+      if (top == null || !repos.contains(_norm(top))) continue;
+      final mine = (await ChangeGroups.load(top)).sessions[session];
+      if (mine == null ? path == null : !autoGroupName.hasMatch(mine)) continue;
+      final f = File('${_cacheDir()}/nombre/$session');
+      final asked = f.existsSync() ? int.tryParse(f.readAsStringSync()) ?? 0 : 0;
+      if (asked >= 3) return null;
+      f.parent.createSync(recursive: true);
+      f.writeAsStringSync('${asked + 1}');
+      return top;
+    }
+  } catch (_) {
+    // el hook nunca corta el trabajo de Claude por un error suyo
+  }
+  return null;
+}
 
 /// Foto antes de la herramienta y reparto después (ver [_hook]). [rel] es el
 /// archivo que edita (null = un Bash: todo el repo). Devuelve el grupo si lo

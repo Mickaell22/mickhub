@@ -6,6 +6,7 @@ usuario (el dueño): se autentica con un token fijo en MICKHUB_API_TOKEN.
 
 import hmac
 import os
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime
 
@@ -254,6 +255,8 @@ def search(q: str = "", repo: str = "", author: str = "", limit: int = 50, offse
     where, args = [], []
     if q:
         where.append("(message ILIKE %s OR summary ILIKE %s OR author ILIKE %s OR hash LIKE %s)")
+        # `_` y `%` son comodines de LIKE: "pa_Ventas" tiene que buscar ese texto.
+        q = re.sub(r"([\\%_])", r"\\\1", q)
         args += [f"%{q}%"] * 3 + [f"{q}%"]
     if repo:
         where.append("repo = %s")

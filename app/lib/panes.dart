@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' show max;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -103,28 +104,28 @@ Widget emptyState(String title, [String? detail, List<Widget> actions = const []
         ],
       )
     : Center(
-  child: Padding(
-    padding: const EdgeInsets.all(Gh.sp * 3),
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(title, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
-        if (detail != null) ...[
-          const SizedBox(height: Gh.sp),
-          Text(
-            detail,
-            textAlign: TextAlign.center,
-            style: TextStyle(color: Gh.textSecondary),
+        child: Padding(
+          padding: const EdgeInsets.all(Gh.sp * 3),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(title, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+              if (detail != null) ...[
+                const SizedBox(height: Gh.sp),
+                Text(
+                  detail,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Gh.textSecondary),
+                ),
+              ],
+              if (actions.isNotEmpty) ...[
+                const SizedBox(height: Gh.sp * 2),
+                Wrap(spacing: Gh.sp, runSpacing: Gh.sp, alignment: WrapAlignment.center, children: actions),
+              ],
+            ],
           ),
-        ],
-        if (actions.isNotEmpty) ...[
-          const SizedBox(height: Gh.sp * 2),
-          Wrap(spacing: Gh.sp, runSpacing: Gh.sp, alignment: WrapAlignment.center, children: actions),
-        ],
-      ],
-    ),
-  ),
-);
+        ),
+      );
 
 /// Aviso sobre un diff de un archivo UTF-16 mostrado como texto.
 Widget utf16Notice() => Container(
@@ -167,12 +168,17 @@ class ChangesPane extends StatefulWidget {
     required this.onFocusFile,
     required this.trash,
     required this.editorCommand,
+    this.originUrl,
+    this.remoteBranch,
     this.account,
     this.summaries,
     this.onOpenSession,
   });
   final String repo;
   final String branch;
+
+  /// Para "Ver en GitHub": el remoto y la rama publicada (null = sin publicar).
+  final String? originUrl, remoteBranch;
   final int tick;
   final Widget Function(Widget sidebar, Widget main) layout;
   final VoidCallback onCommitted;
@@ -208,7 +214,22 @@ final _snapshots = <String, _Snapshot>{};
 /// escrito la IA se perdía: había que volver a generarlo.
 final _drafts = <String, (String, String)>{};
 
+/// Repos donde se está corrigiendo el último commit (amend): su hash y el
+/// mensaje que había a medio escribir, para devolverlo al cancelar.
+final _amending = <String, (String, (String, String)?)>{};
+
 class _ChangesPaneState extends State<ChangesPane> {
+  // Al empezar a corregir nada va marcado: se elige qué se suma al commit.
+  late bool _untick = _amending.containsKey(widget.repo);
+  bool get _amend => _amending.containsKey(widget.repo);
+
+  void _stopAmend() {
+    final draft = _amending.remove(widget.repo)?.$2;
+    _summary.text = draft?.$1 ?? '';
+    _description.text = draft?.$2 ?? '';
+    setState(_excluded.clear);
+  }
+
   List<FileChange> _files = [];
   List<Protected> _protected = [];
   List<Shelf> _shelves = [];
@@ -292,6 +313,9 @@ class _ChangesPaneState extends State<ChangesPane> {
 
   @override
   void dispose() {
+    for (final c in _conflictScroll.values) {
+      c.dispose();
+    }
     escapeTick.removeListener(_deselect);
     _groupsWatch?.cancel();
     _groupsDebounce?.cancel();
@@ -362,7 +386,11 @@ class _ChangesPaneState extends State<ChangesPane> {
           continue;
         }
         _snapshots[widget.repo] = r;
-        setState(() => _apply(r));
+        setState(() {
+          _apply(r);
+          if (_untick) _excluded.addAll(_rows.map((r) => _key(r.$1, r.$2.path)));
+          _untick = false;
+        });
         if (groups.commits.isNotEmpty) {
           final up = await unpushedCommits(widget.repo);
           if (mounted) setState(() => _unpushed = up);
@@ -525,6 +553,7 @@ class _ChangesPaneState extends State<ChangesPane> {
         menuItem('group', Icons.folder_special_outlined, 'Mover $what a grupo…'),
         menuItem('shelve', Icons.inventory_2_outlined, 'Apartar $what…'),
         menuItem('protect', Icons.lock_outline, 'Proteger $what (nunca subirlos)'),
+        if (files.every((f) => f.status == FileStatus.added)) menuItem('ignore', Icons.visibility_off_outlined, 'Agregar a .gitignore…'),
         const PopupMenuDivider(),
         menuItem('discard', Icons.delete_outline, 'Descartar $what…', danger: true),
       ],
@@ -551,6 +580,8 @@ class _ChangesPaneState extends State<ChangesPane> {
             await protect(widget.repo, f);
           }
         });
+      case 'ignore':
+        await _ignore([for (final f in files) f.path]);
       case 'discard':
         if (!await _confirmDiscardMany(what)) return;
         await _guard(() async {
@@ -892,7 +923,11 @@ class _ChangesPaneState extends State<ChangesPane> {
   Widget _mergeBanner() {
     final left = _conflicts;
     final stash = _merge == MergeState.stash;
-    final what = _merge == MergeState.rebase ? 'rebase' : 'merge';
+    final what = switch (_merge) {
+      MergeState.rebase => 'rebase',
+      MergeState.revert => 'revertir',
+      _ => 'merge',
+    };
     return Container(
       padding: const EdgeInsets.all(Gh.sp),
       decoration: BoxDecoration(
@@ -909,7 +944,7 @@ class _ChangesPaneState extends State<ChangesPane> {
               Expanded(
                 child: Text(
                   left == 0
-                      ? (stash ? 'Conflictos resueltos. Aprieta Listo.' : 'Conflictos resueltos. Termina el $what.')
+                      ? ('Conflictos resueltos. ${_merge == MergeState.revert ? 'Termina de revertir.' : 'Termina el $what.'}')
                       : '$left ${left == 1 ? 'archivo' : 'archivos'} en conflicto',
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
@@ -925,37 +960,47 @@ class _ChangesPaneState extends State<ChangesPane> {
                 style: TextStyle(fontSize: Gh.fontSizeSm, color: Gh.textSecondary),
               ),
             ),
-          const SizedBox(height: 6),
-          Row(
-            children: [
-              // Al volver a poner un apartado no hay nada que abortar: la copia
-              // de los cambios sigue en Apartados.
-              if (!stash) ...[
+          if (_merge == MergeState.revert)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                'El commit que quieres revertir choca con cambios posteriores en las mismas líneas. Elige con qué quedarte, o aborta y todo vuelve a como estaba.',
+                style: TextStyle(fontSize: Gh.fontSizeSm, color: Gh.textSecondary),
+              ),
+            ),
+          // Al volver a poner un apartado no hay nada que abortar (la copia sigue en
+          // Apartados) ni que terminar (se cierra solo con el último, [settleStash]).
+          if (!stash) ...[
+            const SizedBox(height: 6),
+            Row(
+              children: [
                 Expanded(
                   child: OutlinedButton(
                     onPressed: () => _guard(() => abortMerge(widget.repo, _merge).then((_) => widget.onCommitted())),
-                    child: Text('Abortar $what'),
+                    child: Text(_merge == MergeState.revert ? 'Abortar' : 'Abortar $what'),
                   ),
                 ),
                 const SizedBox(width: 6),
-              ],
-              Expanded(
-                child: FilledButton(
-                  onPressed: left > 0
-                      ? null
-                      : () => _guard(() async {
-                          await finishMerge(widget.repo, _merge, identity: widget.account?.identityArgs ?? const []);
-                          widget.onCommitted();
-                        }),
-                  child: Text(stash ? 'Listo' : 'Terminar'),
+                Expanded(
+                  child: FilledButton(
+                    onPressed: left > 0
+                        ? null
+                        : () => _guard(() async {
+                            await finishMerge(widget.repo, _merge, identity: widget.account?.identityArgs ?? const []);
+                            widget.onCommitted();
+                          }),
+                    child: const Text('Terminar'),
+                  ),
                 ),
-              ),
-            ],
-          ),
+              ],
+            ),
+          ],
         ],
       ),
     );
   }
+
+  final _conflictScroll = <String, ScrollController>{};
 
   /// Archivo en conflicto: el contenido con las marcas, mi parte y la del remoto
   /// en colores, y las formas de resolverlo.
@@ -987,18 +1032,20 @@ class _ChangesPaneState extends State<ChangesPane> {
               Text(
                 _merge == MergeState.stash
                     ? 'Verde: lo que llegó del remoto · Azul: tus cambios.  '
+                    : _merge == MergeState.revert
+                    ? 'Verde: como está ahora · Azul: como quedaría al revertir.  '
                     : 'Verde: tu versión · Azul: la del remoto.  ',
                 style: TextStyle(color: Gh.textSecondary),
               ),
               OutlinedButton.icon(
-                onPressed: () => _guard(() => resolveWith(widget.repo, f.path, mine: true, state: _merge)),
+                onPressed: () => _resolve(() => resolveWith(widget.repo, f.path, mine: true, state: _merge)),
                 icon: const Icon(Icons.person_outline, size: 16),
-                label: const Text('Usar mi versión'),
+                label: Text(_merge == MergeState.revert ? 'Dejar como está' : 'Usar mi versión'),
               ),
               OutlinedButton.icon(
-                onPressed: () => _guard(() => resolveWith(widget.repo, f.path, mine: false, state: _merge)),
+                onPressed: () => _resolve(() => resolveWith(widget.repo, f.path, mine: false, state: _merge)),
                 icon: const Icon(Icons.cloud_download_outlined, size: 16),
-                label: const Text('Usar la del remoto'),
+                label: Text(_merge == MergeState.revert ? 'Usar la revertida' : 'Usar la del remoto'),
               ),
               OutlinedButton.icon(
                 onPressed: () => _openFileInEditor(f),
@@ -1006,7 +1053,7 @@ class _ChangesPaneState extends State<ChangesPane> {
                 label: const Text('Corregir en el editor'),
               ),
               FilledButton.icon(
-                onPressed: parts.contains(ConflictPart.marker) ? null : () => _guard(() => markResolved(widget.repo, f.path)),
+                onPressed: parts.contains(ConflictPart.marker) ? null : () => _resolve(() => markResolved(widget.repo, f.path)),
                 icon: const Icon(Icons.check, size: 16),
                 label: const Text('Marcar como resuelto'),
               ),
@@ -1018,6 +1065,12 @@ class _ChangesPaneState extends State<ChangesPane> {
         Expanded(
           child: SelectionArea(
             child: ListView.builder(
+              // Abre en el primer conflicto, no en la línea 1.
+              key: ValueKey(('conflicto', f.path)),
+              controller: _conflictScroll.putIfAbsent(
+                '${widget.repo}/${f.path}',
+                () => ScrollController(initialScrollOffset: max(0, parts.indexOf(ConflictPart.marker) - 4) * 18.0),
+              ),
               itemCount: lines.length,
               itemExtent: 18,
               itemBuilder: (_, i) => Container(
@@ -1046,10 +1099,15 @@ class _ChangesPaneState extends State<ChangesPane> {
         menuItem('protect', Icons.lock_outline, 'Proteger cambio local (nunca subirlo)'),
         menuItem('shelve', Icons.inventory_2_outlined, 'Apartar este archivo…'),
         menuItem('group', Icons.folder_special_outlined, 'Mover a grupo…'),
+        // Solo los nuevos: git no ignora un archivo que ya está en el repo.
+        if (f.status == FileStatus.added) menuItem('ignore', Icons.visibility_off_outlined, 'Agregar a .gitignore…'),
         const PopupMenuDivider(),
         if (f.status != FileStatus.deleted) menuItem('editor', Icons.code, 'Abrir en el editor'),
         menuItem('copy', Icons.content_copy, 'Copiar ruta'),
         menuItem('folder', Icons.folder_open_outlined, 'Abrir carpeta del archivo'),
+        // Uno nuevo todavía no existe en la web.
+        if (f.status != FileStatus.added)
+          if (webName(widget.originUrl) case final web?) menuItem('web', Icons.open_in_new, 'Ver en $web'),
         const PopupMenuDivider(),
         menuItem('discard', Icons.delete_outline, 'Descartar cambios…', danger: true),
       ],
@@ -1061,6 +1119,8 @@ class _ChangesPaneState extends State<ChangesPane> {
         await _shelve([f]);
       case 'group':
         await _moveFileTo(f, at);
+      case 'ignore':
+        await _ignore([f.path]);
       case 'discard':
         if (await _confirmDiscard(f)) {
           await _guard(() async {
@@ -1075,7 +1135,91 @@ class _ChangesPaneState extends State<ChangesPane> {
         await Clipboard.setData(ClipboardData(text: f.path));
       case 'folder':
         widget.onOpenFolder(dir);
+      case 'web':
+        await openUrl(fileWebUrl(widget.originUrl, f.oldPath ?? f.path, branch: widget.remoteBranch)!);
     }
+  }
+
+  /// Elige qué línea de `.gitignore` tapa a [paths] y la agrega.
+  Future<void> _ignore(List<String> paths) async {
+    final o = ignoreOptions(paths);
+    final tracked = (await git(['ls-files', '-z'], cwd: widget.repo)).split('\x00').where((p) => p.isNotEmpty).toList();
+    if (!mounted) return;
+    // (qué es, líneas, cuántos archivos que ya están en el repo son de ese tipo)
+    final options = [
+      (paths.length == 1 ? 'Solo este archivo' : 'Solo estos ${paths.length} archivos', o.files, 0),
+      for (final (i, d) in o.folders.indexed)
+        (i == 0 ? 'Toda la carpeta' : 'Toda la carpeta de más arriba', [d], tracked.where((p) => p.startsWith(ignoreFolderPath(d))).length),
+      if (o.extension case final e?) ('Todos los archivos ${e.substring(1)}', [e], tracked.where((p) => p.endsWith(e.substring(1))).length),
+    ];
+    var pick = 0;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setD) => AlertDialog(
+          title: const Text('Agregar a .gitignore', style: TextStyle(fontSize: 14)),
+          scrollable: true,
+          content: SizedBox(
+            width: 460,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final (i, (label, lines, _)) in options.indexed)
+                  InkWell(
+                    onTap: () => setD(() => pick = i),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Row(
+                        children: [
+                          Icon(
+                            pick == i ? Icons.radio_button_checked : Icons.radio_button_off,
+                            size: 16,
+                            color: pick == i ? Gh.link : Gh.textSecondary,
+                          ),
+                          const SizedBox(width: Gh.sp),
+                          Text(label),
+                          const SizedBox(width: Gh.sp),
+                          Expanded(
+                            child: Text(
+                              lines.length == 1 ? lines.first : '${lines.first} y ${lines.length - 1} más',
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontFamily: 'monospace', fontSize: Gh.fontSizeSm, color: Gh.textSecondary),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: Gh.sp),
+                if (options[pick].$3 case final n when n > 0)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: Gh.sp),
+                    child: Text(
+                      'Ojo: el repo ya tiene ${n == 1 ? '1 archivo así' : '$n archivos así'}. Esos siguen igual, pero los nuevos dejarán de aparecer en Cambios.',
+                      style: const TextStyle(color: Gh.modified),
+                    ),
+                  ),
+                Text(
+                  'El .gitignore se sube con el repo y vale para todos. Si es algo solo de tu equipo, usa Proteger.',
+                  style: TextStyle(fontSize: Gh.fontSizeSm, color: Gh.textSecondary),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancelar')),
+            FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Ignorar')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true) return;
+    await _guard(() async {
+      await addToGitignore(widget.repo, options[pick].$2, paths);
+      _mutations++;
+      await reconcile(widget.repo);
+    });
   }
 
   /// Aparta [files] con un nombre: salen del working tree y quedan en
@@ -1163,7 +1307,7 @@ class _ChangesPaneState extends State<ChangesPane> {
     _mutations++;
     await reconcile(widget.repo);
     if (r.skipped.isNotEmpty && mounted) {
-      _snack('${r.skipped.length} archivo(s) ya estaban iguales y no se tocaron: ${r.skipped.join(', ')}');
+      _snack('Ya estaban iguales y no se tocaron: ${r.skipped.join(', ')}');
     }
   });
 
@@ -1202,11 +1346,16 @@ class _ChangesPaneState extends State<ChangesPane> {
     }
   }
 
+  Future<void> _resolve(Future<void> Function() op) => _guard(() async {
+    await op();
+    await settleStash(widget.repo, _merge);
+  });
+
   Future<void> _guard(Future<void> Function() op) async {
     try {
       await op();
     } catch (e) {
-      if (mounted) _snack(e is GitException ? e.message : '$e');
+      if (mounted) _snack(e is GitException ? e.friendly : '$e');
     }
     await _load();
   }
@@ -1287,7 +1436,7 @@ class _ChangesPaneState extends State<ChangesPane> {
         children: [
           if (indent) const SizedBox(width: Gh.sp * 1.5),
           Expanded(
-            child: Tooltip(
+            child: Hint(
               message: p.tracked ? 'Cambios ocultos con skip-worktree' : 'Archivo nuevo ignorado en .git/info/exclude',
               child: Text(
                 p.path,
@@ -1372,7 +1521,7 @@ class _ChangesPaneState extends State<ChangesPane> {
               Expanded(
                 child: FutureBuilder<List<String>>(
                   future: shelfFiles(widget.repo, sh),
-                  builder: (_, snap) => Tooltip(
+                  builder: (_, snap) => Hint(
                     message: (snap.data ?? const []).join('\n'),
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
@@ -1381,8 +1530,8 @@ class _ChangesPaneState extends State<ChangesPane> {
                         Text(sh.name, overflow: TextOverflow.ellipsis),
                         Text(
                           [
-                            sh.branch,
-                            '${snap.data?.length ?? '…'} archivos',
+                            if (sh.branch.isNotEmpty) sh.branch,
+                            snap.data?.length == 1 ? '1 archivo' : '${snap.data?.length ?? '…'} archivos',
                             // De qué grupos son: al recuperarlo vuelven a ellos.
                             ...{for (final f in snap.data ?? const <String>[]) _groups.groupOf(f)}.where((g) => g.isNotEmpty),
                             timeAgo(sh.date),
@@ -1430,6 +1579,11 @@ class _ChangesPaneState extends State<ChangesPane> {
   Future<void> _commit() async {
     setState(() => _committing = true);
     try {
+      final fixing = _amending[widget.repo]?.$1;
+      if (fixing != null && fixing != (await git(['rev-parse', 'HEAD'], cwd: widget.repo)).trim()) {
+        _stopAmend(); // se cambió de rama o se commiteó desde otro lado
+        throw GitException(['commit', '--amend'], 'El último commit ya es otro. Vuelve a elegir "Corregir" en el Historial.');
+      }
       final (whole, parts) = _marked();
       final used = <String, List<String>>{};
       for (final r in _rows) {
@@ -1444,12 +1598,14 @@ class _ChangesPaneState extends State<ChangesPane> {
         _description.text,
         identity: widget.account?.identityArgs ?? const [],
         partial: {for (final e in parts.entries) e.key: selectHunks(e.value.$1, e.value.$2)!},
+        amend: fixing != null,
       );
+      final draft = _amending.remove(widget.repo)?.$2;
       // El grupo viaja con el commit (Historial, y la cabecera no queda vacía).
       final hash = (await git(['rev-parse', 'HEAD'], cwd: widget.repo)).trim();
       _mutations++;
       _groups = await ChangeGroups.update(widget.repo, (g) {
-        g.recordCommit(hash, used);
+        fixing == null ? g.recordCommit(hash, used) : g.amendCommit(fixing, hash, used);
         g.committed(
           used.keys,
           whole.map((f) => f.path),
@@ -1461,11 +1617,11 @@ class _ChangesPaneState extends State<ChangesPane> {
         ); // si vuelven a cambiar, es otro cambio
       });
       _groups = await reconcile(widget.repo);
-      _summary.clear();
-      _description.clear();
+      _summary.text = draft?.$1 ?? '';
+      _description.text = draft?.$2 ?? '';
       widget.onCommitted();
     } on GitException catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('No se pudo hacer el commit: ${e.message}')));
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('No se pudo hacer el commit: ${e.friendly}')));
     } finally {
       if (mounted) setState(() => _committing = false);
     }
@@ -1551,7 +1707,7 @@ class _ChangesPaneState extends State<ChangesPane> {
               Icon(group.isEmpty ? Icons.folder_off_outlined : Icons.folder_special_outlined, size: 14, color: Gh.link),
               const SizedBox(width: 6),
               Expanded(
-                child: Tooltip(
+                child: Hint(
                   message: _groups.descriptions[group] ?? '',
                   waitDuration: const Duration(milliseconds: 400),
                   child: Text(
@@ -1562,7 +1718,7 @@ class _ChangesPaneState extends State<ChangesPane> {
                 ),
               ),
               if (_groups.descriptions[group] case final d? when d.isNotEmpty)
-                Tooltip(
+                Hint(
                   message: d,
                   child: Padding(
                     padding: const EdgeInsets.only(right: 4),
@@ -1570,12 +1726,12 @@ class _ChangesPaneState extends State<ChangesPane> {
                   ),
                 ),
               if (active)
-                const Tooltip(
+                const Hint(
                   message: 'Grupo activo: lo nuevo que toques cae aquí',
                   child: Icon(Icons.star, size: 14, color: Gh.modified),
                 ),
               if (_groupCommits(group) case final n when n > 0)
-                Tooltip(
+                Hint(
                   message: n == 1 ? '1 commit de este grupo sin subir' : '$n commits de este grupo sin subir',
                   child: Row(
                     children: [
@@ -1614,7 +1770,7 @@ class _ChangesPaneState extends State<ChangesPane> {
             onChanged: (v) => setState(() => v! ? _excluded.remove(_key(group, f.path)) : _excluded.add(_key(group, f.path))),
           ),
           Expanded(
-            child: Tooltip(
+            child: Hint(
               message: split ? '${f.path}\nRepartido: aquí solo se ven los bloques de este grupo' : f.path,
               waitDuration: const Duration(seconds: 1),
               child: Text(f.path, overflow: TextOverflow.ellipsis),
@@ -1669,12 +1825,14 @@ class _ChangesPaneState extends State<ChangesPane> {
                       ),
               ),
               Expanded(child: Text(n == 1 ? '1 archivo cambiado' : '$n archivos cambiados', textAlign: TextAlign.center)),
-              IconButton(
-                tooltip: 'Nuevo grupo de cambios',
-                iconSize: 16,
-                visualDensity: VisualDensity.compact,
-                onPressed: () => _newGroup(),
-                icon: const Icon(Icons.create_new_folder_outlined),
+              Hint(
+                message: 'Nuevo grupo de cambios',
+                child: IconButton(
+                  iconSize: 16,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => _newGroup(),
+                  icon: const Icon(Icons.create_new_folder_outlined),
+                ),
               ),
             ],
           ),
@@ -1715,7 +1873,12 @@ class _ChangesPaneState extends State<ChangesPane> {
           label: const Text('Abrir en el editor'),
         ),
       ], true),
-      (_, null, _) => emptyState('Selecciona un archivo', 'Elige un archivo de la lista para ver sus cambios. Esc vuelve aquí.', const [], true),
+      (_, null, _) => emptyState(
+        'Selecciona un archivo',
+        'Elige un archivo de la lista para ver sus cambios. Esc vuelve aquí.',
+        const [],
+        true,
+      ),
       (_, final f?, _) when f.status == FileStatus.conflicted => _conflictView(f),
       // Imágenes: antes (último commit) y después (lo que hay en disco).
       (_, final f?, _) when isImagePath(f.path) => Column(
@@ -1760,7 +1923,7 @@ class _ChangesPaneState extends State<ChangesPane> {
     final a = widget.account;
     final who = a != null && a.hasIdentity ? '${a.gitName} <${a.gitEmail}>' : _gitIdentity;
     final text = who == null ? 'Sin nombre/email de git configurado' : 'Commit como $who';
-    return Tooltip(
+    return Hint(
       message: a == null ? 'Identidad de la configuración de git' : 'Cuenta ${a.label}',
       child: Row(
         children: [
@@ -1787,7 +1950,7 @@ class _ChangesPaneState extends State<ChangesPane> {
   }
 
   Widget _commitBox(int checked) {
-    final can = checked > 0 && _summary.text.trim().isNotEmpty && !_committing;
+    final can = (checked > 0 || _amend) && _summary.text.trim().isNotEmpty && !_committing && _merge == MergeState.none;
     return CallbackShortcuts(
       bindings: {const SingleActivator(LogicalKeyboardKey.enter, control: true): () => can ? _commit() : null},
       child: _commitBoxBody(checked, can),
@@ -1806,6 +1969,22 @@ class _ChangesPaneState extends State<ChangesPane> {
         children: [
           _commitAs(),
           const SizedBox(height: 6),
+          if (_amend) ...[
+            Row(
+              children: [
+                const Icon(Icons.edit_outlined, size: 14, color: Gh.modified),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Corrigiendo el último commit. Lo que marques se le suma.',
+                    style: TextStyle(fontSize: Gh.fontSizeSm, color: Gh.textSecondary),
+                  ),
+                ),
+                TextButton(onPressed: _committing ? null : _stopAmend, child: const Text('Cancelar')),
+              ],
+            ),
+            const SizedBox(height: 6),
+          ],
           TextField(
             controller: _summary,
             enabled: !_drafting,
@@ -1842,11 +2021,18 @@ class _ChangesPaneState extends State<ChangesPane> {
               Expanded(
                 child: FilledButton(
                   onPressed: can ? _commit : null,
-                  child: Text(_committing ? 'Haciendo commit…' : 'Commit a ${widget.branch}', overflow: TextOverflow.ellipsis),
+                  child: Text(
+                    _committing
+                        ? 'Haciendo commit…'
+                        : _amend
+                        ? 'Corregir el último commit'
+                        : 'Commit a ${widget.branch}',
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ),
               const SizedBox(width: 6),
-              Tooltip(
+              Hint(
                 message: 'Apartar los archivos marcados',
                 child: OutlinedButton(
                   onPressed: checked == 0
@@ -1872,7 +2058,6 @@ class HistoryPane extends StatefulWidget {
   const HistoryPane({
     super.key,
     required this.repo,
-    required this.ahead,
     required this.tick,
     required this.layout,
     required this.onChanged,
@@ -1882,9 +2067,12 @@ class HistoryPane extends StatefulWidget {
     this.summaries,
     this.onOpenSession,
     this.focusHash,
+    this.onAmend,
   });
+
+  /// Empezó a corregir el último commit: el Shell pasa a Cambios.
+  final VoidCallback? onAmend;
   final String repo;
-  final int ahead;
 
   /// Commit a abrir al entrar (elegido en la pestaña Resúmenes); puede no
   /// estar en la rama actual.
@@ -1909,6 +2097,7 @@ class HistoryPane extends StatefulWidget {
 }
 
 class _HistoryPaneState extends State<HistoryPane> {
+  Set<String> _unpushed = {}; // sin subir a ningún remoto; vale también en una rama sin publicar
   List<Commit> _commits = []; // páginas cargadas de la rama, en orden
   bool _hasMore = false, _loadingMore = false;
   String _query = '';
@@ -1956,10 +2145,11 @@ class _HistoryPaneState extends State<HistoryPane> {
   }
 
   Future<void> _load() async {
-    final (commits, groups) = await (log(widget.repo), ChangeGroups.load(widget.repo)).wait;
+    final (commits, groups, unpushed) = await (log(widget.repo), ChangeGroups.load(widget.repo), unpushedCommits(widget.repo)).wait;
     if (!mounted) return;
     setState(() {
       _commits = commits;
+      _unpushed = unpushed;
       _commitGroups = groups.commits;
       _groupSessions = groups.sessions;
       _groupDescriptions = groups.descriptions;
@@ -1971,7 +2161,9 @@ class _HistoryPaneState extends State<HistoryPane> {
         : null;
     if (!mounted) return;
     if (_selected == null && widget.focusHash != null && focus == null) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Ese commit no está en este repo todavía: trae los cambios (fetch).')));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Ese commit no está en este repo todavía: trae los cambios (fetch).')));
     }
     // Como en Cambios: no se abre el primero solo, solo el que ya estaba o el pedido.
     final keep = focus ?? commits.where((c) => c.hash == _selected?.hash).firstOrNull;
@@ -2076,7 +2268,7 @@ class _HistoryPaneState extends State<HistoryPane> {
           child: Row(
             children: [
               Expanded(
-                child: Tooltip(
+                child: Hint(
                   message: f.path,
                   waitDuration: const Duration(seconds: 1),
                   child: Text(f.path, overflow: TextOverflow.ellipsis),
@@ -2186,6 +2378,7 @@ class _HistoryPaneState extends State<HistoryPane> {
   /// Clic derecho en un archivo de un commit.
   Future<void> _commitFileMenu(FileChange f, Offset at) async {
     final exists = File('${widget.repo}/${f.path}').existsSync();
+    final hash = _selected!.hash;
     final action = await showMenu<String>(
       context: context,
       position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
@@ -2195,6 +2388,9 @@ class _HistoryPaneState extends State<HistoryPane> {
           menuItem('editor', Icons.code, 'Abrir la versión actual en el editor'),
           menuItem('folder', Icons.folder_open_outlined, 'Abrir carpeta del archivo'),
         ],
+        // Uno borrado ya no está en ese commit.
+        if (f.status != FileStatus.deleted)
+          if (webName(widget.originUrl) case final web?) menuItem('web', Icons.open_in_new, 'Ver en $web (este commit)'),
       ],
     );
     switch (action) {
@@ -2210,6 +2406,8 @@ class _HistoryPaneState extends State<HistoryPane> {
         }
       case 'folder':
         await openFolder(File('${widget.repo}/${f.path}').parent.path);
+      case 'web':
+        await openUrl(fileWebUrl(widget.originUrl, f.path, commit: hash)!);
     }
   }
 
@@ -2237,17 +2435,20 @@ class _HistoryPaneState extends State<HistoryPane> {
   /// todavía no se subió.
   Future<void> _commitMenu(Commit c, Offset at) async {
     final isLast = _commits.isNotEmpty && _commits.first.hash == c.hash;
-    final unpushed = _commits.take(widget.ahead).any((x) => x.hash == c.hash);
+    final unpushed = _unpushed.contains(c.hash);
     final web = commitWebUrl(widget.originUrl, c.hash);
+    final merge = isLast && unpushed && await isMergeCommit(widget.repo, c.hash);
+    if (!mounted) return;
     final action = await showMenu<String>(
       context: context,
       position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
       items: [
         menuItem('copy', Icons.content_copy, 'Copiar hash'),
-        if (web != null) menuItem('web', Icons.open_in_new, 'Ver en el navegador'),
+        if (web != null) menuItem('web', Icons.open_in_new, 'Ver en ${webName(widget.originUrl)}'),
         ..._sessionItems(_commitGroups[c.hash]?.keys ?? const [], _groupSessions),
         const PopupMenuDivider(),
-        if (isLast && unpushed) menuItem('undo', Icons.undo, 'Deshacer este commit (vuelve a Cambios)'),
+        if (isLast && unpushed && !merge) menuItem('amend', Icons.edit_outlined, 'Corregir este commit…'),
+        if (isLast && unpushed && _commits.length > 1) menuItem('undo', Icons.undo, merge ? 'Deshacer este merge' : 'Deshacer este commit'),
         menuItem('revert', Icons.settings_backup_restore, 'Revertir este commit…', danger: true),
       ],
     );
@@ -2259,9 +2460,19 @@ class _HistoryPaneState extends State<HistoryPane> {
         case 'copy':
           await Clipboard.setData(ClipboardData(text: c.hash));
         case 'web':
-          await openFolder(web!); // xdg-open/explorer abren URLs igual que carpetas
+          await openUrl(web!);
+        case 'amend':
+          if (await mergeState(widget.repo) != MergeState.none) {
+            throw GitException(['commit', '--amend'], 'Hay un conflicto sin terminar: resuélvelo primero en Cambios.');
+          }
+          final body = (await git(['log', '-1', '--format=%B', c.hash], cwd: widget.repo)).trim().split('\n');
+          _amending[widget.repo] = (c.hash, _amending[widget.repo]?.$2 ?? _drafts[widget.repo]);
+          _drafts[widget.repo] = (body.first, body.skip(1).join('\n').trim());
+          widget.onAmend?.call();
         case 'undo':
-          await undoLastCommit(widget.repo);
+          final message = await undoCommitGrouped(widget.repo);
+          // Su mensaje vuelve al campo del commit, salvo que ya haya otro a medio escribir.
+          if (message != null && _drafts[widget.repo] == null) _drafts[widget.repo] = message;
           widget.onChanged();
         case 'revert':
           final ok = await showDialog<bool>(
@@ -2284,7 +2495,14 @@ class _HistoryPaneState extends State<HistoryPane> {
           }
       }
     } on GitException catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
+      if (mounted) {
+        final stuck = await mergeState(widget.repo) == MergeState.revert;
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(stuck ? 'Choca con cambios posteriores. Resuélvelo en Cambios (aviso naranja) o aborta.' : e.friendly)),
+        );
+        widget.onChanged();
+      }
     }
   }
 
@@ -2292,8 +2510,7 @@ class _HistoryPaneState extends State<HistoryPane> {
   Widget build(BuildContext context) {
     final searching = _query.trim().isNotEmpty;
     final shown = searching ? (_results ?? const <Commit>[]) : _commits;
-    // Los primeros `ahead` commits de la rama son los que todavía no se subieron.
-    final unpushed = {for (final c in _commits.take(widget.ahead)) c.hash};
+    final unpushed = _unpushed;
     final list = _commits.isEmpty
         ? emptyState('Sin commits', 'Esta rama todavía no tiene commits.')
         : shown.isEmpty
@@ -2339,10 +2556,13 @@ class _HistoryPaneState extends State<HistoryPane> {
                     for (final g in _commitGroups[c.hash]?.keys ?? const <String>[])
                       Padding(
                         padding: const EdgeInsets.only(left: 4),
-                        child: Tooltip(message: _groupDescriptions[g] == null ? 'Grupo de cambios' : 'Grupo de cambios: ${_groupDescriptions[g]}', child: groupChip(g)),
+                        child: Hint(
+                          message: _groupDescriptions[g] == null ? 'Grupo de cambios' : 'Grupo de cambios: ${_groupDescriptions[g]}',
+                          child: groupChip(g),
+                        ),
                       ),
                     if (unpushed.contains(c.hash))
-                      Tooltip(
+                      Hint(
                         message: 'Sin subir',
                         child: Icon(Icons.arrow_upward, size: 14, color: Gh.textSecondary),
                       ),
@@ -2370,7 +2590,12 @@ class _HistoryPaneState extends State<HistoryPane> {
 
     final c = _selected;
     final main = c == null
-        ? emptyState(_commits.isEmpty ? 'Sin commits' : 'Elige un commit', _commits.isEmpty ? null : 'Mira qué cambió y su resumen. Esc vuelve aquí.', const [], true)
+        ? emptyState(
+            _commits.isEmpty ? 'Sin commits' : 'Elige un commit',
+            _commits.isEmpty ? null : 'Mira qué cambió y su resumen. Esc vuelve aquí.',
+            const [],
+            true,
+          )
         : Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -2391,7 +2616,7 @@ class _HistoryPaneState extends State<HistoryPane> {
                         const SizedBox(width: 6),
                         Flexible(
                           child: Text(
-                            '${c.author} · ${c.shortHash} · ${_files.length} archivos · ${timeAgo(c.date)}',
+                            '${c.author} · ${c.shortHash} · ${_files.length == 1 ? '1 archivo' : '${_files.length} archivos'} · ${timeAgo(c.date)}',
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.bodySmall,
                           ),

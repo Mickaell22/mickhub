@@ -49,6 +49,11 @@ class SummariesPane extends StatefulWidget {
   State<SummariesPane> createState() => _SummariesPaneState();
 }
 
+typedef _Report = ({String title, String text, int commits, int cut});
+
+/// [status]: en qué va (null = no se está armando); [notice]: aviso sin mostrar todavía.
+typedef _ReportRun = ({String? status, _Report? report, String? notice});
+
 class _SummariesPaneState extends State<SummariesPane> {
   final _query = TextEditingController();
   Timer? _debounce;
@@ -60,8 +65,23 @@ class _SummariesPaneState extends State<SummariesPane> {
   int _request = 0; // descarta respuestas de búsquedas viejas
   ({int done, int total, int failed})? _batch; // null = no se está resumiendo en lote
   bool _cancel = false;
-  ({String title, String text, int commits, int cut})? _report;
-  String? _reportStatus; // null = no se está armando un reporte
+
+  /// El reporte de cada repo vive fuera del panel: tarda decenas de segundos y
+  /// cambiar de pestaña o de repo lo tiraba a medio hacer, con la IA ya pagada.
+  static final _runs = <String, ValueNotifier<_ReportRun>>{};
+  late final _run = _runs.putIfAbsent(widget.repo, () => ValueNotifier((status: null, report: null, notice: null)));
+  _Report? get _report => _run.value.report;
+  set _report(_Report? r) => _run.value = (status: _reportStatus, report: r, notice: null);
+  String? get _reportStatus => _run.value.status;
+
+  void _onRun() {
+    if (!mounted) return;
+    setState(() {});
+    if (_run.value.notice case final n?) {
+      _run.value = (status: null, report: _report, notice: null);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(n)));
+    }
+  }
 
   /// Junta los commits del período, resume los que falten (lo ya resumido solo
   /// se consulta) y le pide a la API el reporte. Un commit que no se pudo
@@ -75,54 +95,51 @@ class _SummariesPaneState extends State<SummariesPane> {
     final branch = base == null ? '' : await currentBranchName(widget.repo);
     // Lo que va a la IA como período y lo que se muestra.
     final period = base == null ? cfg.period.label.toLowerCase() : 'lo que trae la rama $branch respecto de $base';
-    setState(() => _reportStatus = 'Buscando commits…');
+    // Desde aquí nada depende del panel: puede cerrarse y el reporte sigue.
+    final run = _run, api = widget.api, authorsOf = widget.authorsOf, repoIdOf = widget.repoIdOf, thisId = widget.repoId;
+    void status(String text) => run.value = (status: text, report: null, notice: null);
+    status('Buscando commits…');
     try {
       final found = <({String repo, Commit commit})>[];
       for (final r in repos) {
-        final authors = cfg.team ? const <String>[] : (widget.authorsOf?.call(r) ?? const <String>[]);
+        final authors = cfg.team ? const <String>[] : (authorsOf?.call(r) ?? const <String>[]);
         if (!cfg.team && authors.isEmpty) continue; // repo sin cuenta: no se sabe cuáles son "míos"
         final commits = base == null ? await periodCommits(r, since, until, authors: authors) : await branchCommits(r, base, authors: authors);
         found.addAll([for (final c in commits) (repo: r, commit: c)]);
       }
-      if (!mounted) return;
       if (found.isEmpty) {
-        setState(() => _reportStatus = null);
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(
-          SnackBar(
-            content: Text(
-              base == null
-                  ? 'No hay commits ${cfg.period.label.toLowerCase()}${cfg.team ? '' : ' tuyos'}.'
-                  : 'La rama $branch no trae commits${cfg.team ? '' : ' tuyos'} que $base no tenga.',
-            ),
-          ),
+        final whose = cfg.team ? '' : ' tuyos';
+        run.value = (
+          status: null,
+          report: null,
+          notice: base == null
+              ? 'No hay commits ${cfg.period.label.toLowerCase()}$whose.'
+              : 'La rama $branch no trae commits$whose que $base no tenga.',
         );
         return;
       }
       final items = <({String repo, Commit commit, String summary})>[];
       var next = 0;
       Future<void> worker() async {
-        while (mounted && next < found.length) {
+        while (next < found.length) {
           final f = found[next++];
           String text;
           try {
-            text = (await widget.api.summary(f.repo, f.commit)).text;
-          } on SummaryException {
+            text = (await api.summary(f.repo, f.commit)).text;
+          } on Exception {
             text = f.commit.summary; // sin IA para este: va su mensaje
           }
-          items.add((repo: widget.repoIdOf?.call(f.repo) ?? widget.repoId, commit: f.commit, summary: text));
-          if (mounted) setState(() => _reportStatus = 'Resumiendo commits: ${items.length} de ${found.length}');
+          items.add((repo: repoIdOf?.call(f.repo) ?? thisId, commit: f.commit, summary: text));
+          status('Resumiendo commits: ${items.length} de ${found.length}');
         }
       }
 
       await Future.wait([for (var i = 0; i < _parallel; i++) worker()]);
-      if (!mounted) return;
-      setState(() => _reportStatus = 'Escribiendo el reporte…');
-      final r = await widget.api.report(period, cfg.team, items);
-      if (!mounted) return;
-      setState(() {
-        _report = (
+      status('Escribiendo el reporte…');
+      final r = await api.report(period, cfg.team, items);
+      run.value = (
+        status: null,
+        report: (
           title:
               base != null
               ? 'Lo que trae $branch · respecto de $base'
@@ -130,13 +147,12 @@ class _SummariesPaneState extends State<SummariesPane> {
           text: r.text,
           commits: found.length,
           cut: r.cut,
-        );
-        _reportStatus = null;
-      });
+        ),
+        notice: null,
+      );
+      if (mounted) _load(); // los commits que se resumieron recién
     } catch (e) {
-      if (!mounted) return;
-      setState(() => _reportStatus = null);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('No se pudo armar el reporte: $e')));
+      run.value = (status: null, report: null, notice: 'No se pudo armar el reporte: $e');
     }
   }
 
@@ -149,7 +165,16 @@ class _SummariesPaneState extends State<SummariesPane> {
   void initState() {
     super.initState();
     escapeTick.addListener(_deselect);
+    _run.addListener(_onRun);
+    if (_run.value.notice != null) WidgetsBinding.instance.addPostFrameCallback((_) => _onRun()); // falló con el panel cerrado
     _load();
+  }
+
+  @override
+  void didUpdateWidget(SummariesPane old) {
+    super.didUpdateWidget(old);
+    // Corrigió la dirección o el token: el error viejo ya no vale.
+    if (old.api.base != widget.api.base || old.api.token != widget.api.token) _load();
   }
 
   void _deselect() {
@@ -165,7 +190,11 @@ class _SummariesPaneState extends State<SummariesPane> {
   /// solo se consultan (no gastan tokens). Un fallo no corta el lote.
   Future<void> _summarizeLatest() async {
     final commits = (await log(widget.repo)).take(_batchSize).toList();
-    if (!mounted || commits.isEmpty) return;
+    if (!mounted) return;
+    if (commits.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Este repo todavía no tiene commits.')));
+      return;
+    }
     _cancel = false;
     setState(() => _batch = (done: 0, total: commits.length, failed: 0));
     var next = 0;
@@ -199,6 +228,7 @@ class _SummariesPaneState extends State<SummariesPane> {
   @override
   void dispose() {
     escapeTick.removeListener(_deselect);
+    _run.removeListener(_onRun);
     _cancel = true;
     _debounce?.cancel();
     _query.dispose();

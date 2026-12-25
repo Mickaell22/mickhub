@@ -9,6 +9,7 @@ void main() {
     expect(repoId('git@github.com:dueno/repo.git', '/x'), id);
     expect(repoId('ssh://git@github.com/dueno/repo.git', '/x'), id);
     expect(repoId('https://org@dev.azure.com/org/proy/_git/repo', '/x'), 'dev.azure.com/org/proy/_git/repo');
+    expect(repoId('git@ssh.dev.azure.com:v3/org/proy/repo', '/x'), 'dev.azure.com/org/proy/_git/repo');
     expect(repoId('ssh://git@host:2222/dueno/repo.git', '/x'), 'host:2222/dueno/repo');
     expect(repoId(null, '/home/yo/Proyectos/MiRepo'), 'MiRepo');
   });

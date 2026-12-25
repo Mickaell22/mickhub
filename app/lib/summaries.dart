@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -100,54 +101,65 @@ class SummaryApi {
   /// Resúmenes guardados, más nuevos primero. [repo] vacío = todos los repos.
   Future<List<SummaryRow>> search({String q = '', String repo = '', int offset = 0, int limit = 50}) async {
     final query = Uri(queryParameters: {'q': q, 'repo': repo, 'offset': '$offset', 'limit': '$limit'}).query;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    final rows = await _send('GET', '/summaries?$query', timeout: const Duration(seconds: 30));
     try {
-      final req = await client.getUrl(Uri.parse('$base/summaries?$query'));
-      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-      final res = await req.close().timeout(const Duration(seconds: 30));
-      final text = await res.transform(utf8.decoder).join();
-      if (res.statusCode == 401) throw const SummaryException('La API rechazó el token (apiToken en los ajustes).');
-      if (res.statusCode != 200) throw SummaryException('La API respondió ${res.statusCode}');
-      return [for (final j in jsonDecode(text) as List) SummaryRow.fromJson(j as Map<String, dynamic>)];
-    } on SocketException {
-      throw const SummaryException('No se pudo conectar con la API de resúmenes.');
-    } finally {
-      client.close();
+      return [for (final j in rows as List) SummaryRow.fromJson(j as Map<String, dynamic>)];
+    } on TypeError {
+      throw const SummaryException(_notOurs);
     }
   }
 
-  /// null = 404 (no existe todavía).
   Future<Map<String, dynamic>?> _call(String method, String path, [Map<String, dynamic>? body]) async {
+    final j = await _send(method, path, body: body);
+    if (j != null && j is! Map<String, dynamic>) throw const SummaryException(_notOurs);
+    return j as Map<String, dynamic>?;
+  }
+
+  /// null = 404 (no existe todavía). Todo fallo sale como [SummaryException] con
+  /// un texto que se entiende: la dirección la escribe una persona.
+  Future<Object?> _send(String method, String path, {Map<String, dynamic>? body, Duration timeout = const Duration(minutes: 3)}) async {
+    final uri = Uri.tryParse('$base$path');
+    if (uri == null || !(uri.isScheme('http') || uri.isScheme('https')) || uri.host.isEmpty) {
+      throw const SummaryException('La dirección de la API no es válida: tiene que empezar con http:// o https://.');
+    }
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
-      final req = await client.openUrl(method, Uri.parse('$base$path'));
+      final req = await client.openUrl(method, uri);
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
       if (body != null) {
         req.headers.contentType = ContentType.json;
         req.add(utf8.encode(jsonEncode(body)));
       }
       // Resumir un commit nuevo tarda lo que tarde DeepSeek (varios segundos).
-      final res = await req.close().timeout(const Duration(minutes: 3));
-      final text = await res.transform(utf8.decoder).join();
-      if (res.statusCode == 404 && method == 'GET') return null;
-      if (res.statusCode == 401) throw const SummaryException('La API rechazó el token (apiToken en los ajustes).');
-      if (res.statusCode != 200) {
-        final detail = (() {
-          try {
-            return (jsonDecode(text) as Map)['detail'];
-          } catch (_) {
-            return null;
-          }
-        })();
-        throw SummaryException('La API respondió ${res.statusCode}${detail != null ? ': $detail' : ''}');
+      final res = await req.close().timeout(timeout);
+      final text = await res.transform(const Utf8Decoder(allowMalformed: true)).join().timeout(timeout);
+      Object? json;
+      try {
+        json = jsonDecode(text);
+      } on FormatException {
+        json = null;
       }
-      return jsonDecode(text) as Map<String, dynamic>;
-    } on SocketException {
+      final detail = json is Map ? json['detail'] : null;
+      // Un 404 sin el `detail` de la API es otro servidor, no un resumen que falta.
+      if (res.statusCode == 404 && method == 'GET' && detail != null) return null;
+      if (res.statusCode == 401) throw const SummaryException('La API rechazó el token.');
+      if (res.statusCode != 200) throw SummaryException('La API respondió ${res.statusCode}${detail is String ? ': $detail' : ''}');
+      if (json == null) throw const SummaryException(_notOurs);
+      return json;
+    } on TimeoutException {
+      throw const SummaryException('La API tardó demasiado en responder.');
+    } on TlsException {
+      throw const SummaryException('No se pudo abrir una conexión segura con la API (certificado o https).');
+    } on IOException {
       throw const SummaryException('No se pudo conectar con la API de resúmenes.');
+    } on FormatException {
+      throw const SummaryException('El token de la API tiene caracteres que no van.');
     } finally {
-      client.close();
+      client.close(force: true);
     }
   }
+
+  static const _notOurs = 'Esa dirección respondió, pero no es la API de MickHub.';
 }
 
 /// La API usa solo el principio del diff (MAX_DIFF_CHARS); mandar un commit
@@ -170,5 +182,7 @@ String repoId(String? remote, String path) {
   if (remote == null || remote.isEmpty) return path.split(RegExp(r'[/\\]')).where((p) => p.isNotEmpty).last;
   var r = remote.trim().replaceFirst(RegExp(r'^[a-z+]+://'), '').replaceFirst(RegExp(r'^[^@/]+@'), '');
   r = r.replaceFirstMapped(RegExp(r'^([^/:]+):(?!\d)'), (m) => '${m[1]}/'); // git@host:dueño/repo
+  // Azure por SSH es otra dirección para el mismo repo.
+  r = r.replaceFirstMapped(RegExp(r'^ssh\.dev\.azure\.com/v3/([^/]+)/([^/]+)/'), (m) => 'dev.azure.com/${m[1]}/${m[2]}/_git/');
   return r.replaceFirst(RegExp(r'\.git/?$'), '').replaceFirst(RegExp(r'/$'), '');
 }

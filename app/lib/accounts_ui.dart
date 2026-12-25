@@ -450,7 +450,7 @@ class _PatDialogState extends State<_PatDialog> {
             Align(
               alignment: Alignment.centerLeft,
               child: TextButton.icon(
-                onPressed: () => openFolder(azureTokensUrl(org)),
+                onPressed: () => openUrl(azureTokensUrl(org)),
                 icon: const Icon(Icons.open_in_new, size: 14),
                 label: const Text('Crear un token en Azure DevOps'),
               ),

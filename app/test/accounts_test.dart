@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mickhub/accounts.dart';
 import 'package:mickhub/avatar.dart';
+import 'package:mickhub/git.dart' show BranchState;
 
 void main() {
   const personal = Account(id: 'p', label: 'Personal', githubUser: 'Mickaell22', gitName: 'Mick', gitEmail: 'mick@personal.test');
@@ -73,6 +74,24 @@ void main() {
       commitWebUrl('https://LuckyERP@dev.azure.com/LuckyERP/ERP/_git/Erp_DB', 'abc'),
       'https://dev.azure.com/LuckyERP/ERP/_git/Erp_DB/commit/abc',
     );
+  });
+
+  test('links del repo, la rama y el archivo en GitHub y Azure', () {
+    const gh = 'git@github.com:yo/app.git', az = 'https://org@dev.azure.com/org/Mi%20Proyecto/_git/Db';
+    expect(repoWebUrl(gh), 'https://github.com/yo/app');
+    expect(repoWebUrl(az), 'https://dev.azure.com/org/Mi%20Proyecto/_git/Db');
+    expect(repoWebUrl('git@ssh.dev.azure.com:v3/org/Mi%20Proyecto/Db'), repoWebUrl(az));
+    expect(repoWebUrl('https://dev.azure.com/org/_git/Db'), 'https://dev.azure.com/org/_git/Db');
+    expect(repoWebUrl('https://org.visualstudio.com/DefaultCollection/P/_git/Db'), 'https://org.visualstudio.com/DefaultCollection/P/_git/Db');
+    expect((repoWebUrl(null), repoWebUrl('/srv/repo'), webName('https://gitlab.com/a/b')), (null, null, null));
+    expect((webName(gh), webName(az)), ('GitHub', 'Azure DevOps'));
+
+    expect(branchWebUrl(gh, 'feat/a#1'), 'https://github.com/yo/app/tree/feat/a%231');
+    expect(branchWebUrl(az, 'feat/a'), '${repoWebUrl(az)}?version=GBfeat%2Fa');
+    expect(fileWebUrl(gh, 'sql/[R].[pa X].sql', branch: 'main'), 'https://github.com/yo/app/blob/main/sql/%5BR%5D.%5Bpa%20X%5D.sql');
+    expect(fileWebUrl(gh, 'a.txt'), 'https://github.com/yo/app/blob/HEAD/a.txt');
+    expect(fileWebUrl(az, 'sql/a&b.sql', commit: 'abc'), '${repoWebUrl(az)}?path=%2Fsql%2Fa%26b.sql&version=GCabc');
+    expect(const BranchState('x', upstream: 'origin/feat/x').remoteName, 'feat/x');
   });
 
   test('azureOrgFrom saca la organización de lo que se pegue', () {

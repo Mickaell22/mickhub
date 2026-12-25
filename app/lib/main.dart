@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show min;
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -8,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'accounts.dart';
 import 'accounts_ui.dart';
 import 'avatar.dart';
+import 'change_groups.dart';
 import 'clone_dialog.dart';
 import 'decor.dart';
 import 'git.dart';
@@ -20,6 +22,7 @@ import 'summaries_pane.dart';
 import 'system.dart';
 import 'theme.dart';
 import 'updater.dart';
+import 'welcome.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -65,6 +68,14 @@ class _AppState extends State<_App> {
     title: 'MickHub',
     debugShowCheckedModeBanner: false,
     theme: ghTheme(),
+    // Los avisos van a la derecha: a lo ancho tapaban el botón de commit.
+    builder: (context, child) {
+      final theme = Theme.of(context), left = min(440.0, MediaQuery.sizeOf(context).width * 0.4);
+      return Theme(
+        data: theme.copyWith(snackBarTheme: theme.snackBarTheme.copyWith(insetPadding: EdgeInsets.fromLTRB(left, 5, 16, 16))),
+        child: child!,
+      );
+    },
     home: Shell(settings: widget.settings),
   );
 }
@@ -123,6 +134,7 @@ class _ShellState extends State<Shell> {
         if (_repo != null && (last == null || DateTime.now().difference(last) > const Duration(minutes: 2))) _fetchAll([_repo!]);
       },
     );
+    FocusManager.instance.addLateKeyEventHandler(_lateKey);
     _checkSessions();
     s.trash.purge(Duration(days: s.trashDays)); // la papelera se vacía sola
     // Busca versiones nuevas al abrir y cada 6 h (solo en builds de release).
@@ -140,6 +152,13 @@ class _ShellState extends State<Shell> {
         if (mounted) await _loadRepos(reopen: false);
       });
     });
+    if (!s.welcomed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        s.update((s) => s.welcomed = true);
+        _showWelcome();
+      });
+    }
     _loadRepos();
     // La paleta sigue a los ajustes (Personalización o el JSON editado desde
     // fuera) y a la fecha (cambio de día, temporada que empieza).
@@ -153,6 +172,7 @@ class _ShellState extends State<Shell> {
 
   @override
   void dispose() {
+    FocusManager.instance.removeLateKeyEventHandler(_lateKey);
     s.removeListener(_restyle);
     _lookTimer?.cancel();
     _lifecycle.dispose();
@@ -409,7 +429,7 @@ class _ShellState extends State<Shell> {
               _snack('Se trajeron los cambios, pero chocaron con los tuyos en las mismas líneas. Resuélvelo en Cambios.');
             }
           } on GitException catch (e2) {
-            _snack(e2.message);
+            _snack(e2.friendly);
           }
         }
       } else if (isAuthError(e.message) && account != null && mounted) {
@@ -420,7 +440,7 @@ class _ShellState extends State<Shell> {
           return _sync(only: only);
         }
       } else {
-        _snack(e.message);
+        _snack(e.friendly);
       }
     } finally {
       if (mounted) setState(() => _syncing = false);
@@ -468,7 +488,7 @@ class _ShellState extends State<Shell> {
           ),
           actions: [
             TextButton(onPressed: busy ? null : () => Navigator.pop(c), child: const Text('Más tarde')),
-            TextButton(onPressed: () => openFolder(releasePage), child: const Text('Ver en GitHub')),
+            TextButton(onPressed: () => openUrl(releasePage), child: const Text('Ver en GitHub')),
             FilledButton.icon(
               icon: busy
                   ? const SizedBox.square(dimension: 14, child: CircularProgressIndicator(strokeWidth: 2))
@@ -543,9 +563,59 @@ class _ShellState extends State<Shell> {
       // Una remota crea la local que la sigue, con el mismo nombre.
       await git(remote ? ['switch', '--track', name] : ['switch', name], cwd: _repo);
     } on GitException catch (e) {
-      _snack(e.message);
+      final blocking = pullBlockedBy(e.message);
+      if (blocking == null) {
+        _snack(e.friendly);
+      } else if (mounted) {
+        await _switchShelving(name, blocking, remote: remote);
+      }
     }
     await _refresh();
+  }
+
+  /// Los cambios sin commitear chocan con la otra rama: como Desktop, ofrece
+  /// dejarlos guardados en la de ahora y cambiar.
+  Future<void> _switchShelving(String name, List<String> blocking, {required bool remote}) async {
+    final repo = _repo!, from = _branch?.name ?? '';
+    final locked = {for (final p in await protectedFiles(repo)) p.path};
+    if (blocking.any(locked.contains)) {
+      return _snack(
+        'La otra rama trae otra versión de archivos que tienes protegidos: ${blocking.where(locked.contains).join(', ')}. Desprotégelos para cambiar.',
+      );
+    }
+    if (!mounted) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Tus cambios chocan con esa rama', style: TextStyle(fontSize: 14)),
+        content: SizedBox(
+          width: 460,
+          child: Text(
+            '"$name" tiene otra versión de archivos que cambiaste sin commitear:\n\n'
+            '${blocking.map((p) => '  • $p').join('\n')}\n\n'
+            'MickHub puede apartar todos tus cambios de "$from" y cambiar. Quedan en Apartados para recuperarlos cuando vuelvas.',
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancelar')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Apartar y cambiar')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await shelveGrouped(
+        repo,
+        'Cambios de $from',
+        whole: [
+          for (final f in await status(repo)) ...[f.path, ?f.oldPath],
+        ],
+      );
+      await git(remote ? ['switch', '--track', name] : ['switch', name], cwd: repo);
+      _snack('Tus cambios quedaron en Apartados como "Cambios de $from".');
+    } on GitException catch (e) {
+      _snack(e.friendly);
+    }
   }
 
   /// Atajos de teclado (los de GitHub Desktop donde hay uno equivalente).
@@ -559,6 +629,8 @@ class _ShellState extends State<Shell> {
     ('Ctrl+Shift+F', 'Abrir la carpeta del repo'),
     ('Ctrl+Shift+A', 'Abrir el repo en el editor'),
     ('Ctrl+`', 'Abrir el repo en la terminal'),
+    ('Ctrl+Shift+G', 'Ver el repo en GitHub (o Azure DevOps)'),
+    ('Ctrl+Alt+B', 'Ver la rama en GitHub (o Azure DevOps)'),
     ('Ctrl+Enter', 'Hacer commit'),
     ('F5', 'Refrescar'),
     ('Esc', 'Cerrar el desplegable, o volver a la vista vacía (soltar el archivo o commit abierto)'),
@@ -581,13 +653,33 @@ class _ShellState extends State<Shell> {
         const SingleActivator(LogicalKeyboardKey.keyF, control: true, shift: true): () => _openFolder(repo),
         const SingleActivator(LogicalKeyboardKey.keyA, control: true, shift: true): () => _openEditor(repo),
         const SingleActivator(LogicalKeyboardKey.backquote, control: true): () => _openTerminal(repo),
+        const SingleActivator(LogicalKeyboardKey.keyG, control: true, shift: true): () => _openWeb(repoWebUrl(_origins[repo])),
+        const SingleActivator(LogicalKeyboardKey.keyB, control: true, alt: true): _openBranchWeb,
         const SingleActivator(LogicalKeyboardKey.f5): _refresh,
       },
       // Esc: cierra el desplegable; sin desplegable, el panel suelta lo elegido.
-      const SingleActivator(LogicalKeyboardKey.escape): () => _foldout == Foldout.none ? escapeTick.value++ : setState(() => _foldout = Foldout.none),
+      const SingleActivator(LogicalKeyboardKey.escape): () =>
+          _foldout == Foldout.none ? escapeTick.value++ : setState(() => _foldout = Foldout.none),
       const SingleActivator(LogicalKeyboardKey.slash, control: true): _showShortcuts,
     };
   }
+
+  /// Los atajos también sin nada enfocado. Al desaparecer lo que tenía el foco (el
+  /// filtro de un desplegable, un botón que se deshabilita) las teclas ya no pasan
+  /// por [CallbackShortcuts] y todos los atajos morían hasta hacer clic en un
+  /// campo. Aquí solo llega lo que nadie atendió; con un diálogo o menú abierto, nada.
+  KeyEventResult _lateKey(KeyEvent e) {
+    if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? false)) return KeyEventResult.ignored;
+    for (final MapEntry(key: activator, value: run) in _shortcuts.entries) {
+      if (!activator.accepts(e, HardwareKeyboard.instance)) continue;
+      run();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _showWelcome() =>
+      showWelcome(context, s, onAccounts: () => showAccountsDialog(context, s, _sessions, () => setState(() {})), onClone: _clone);
 
   void _showShortcuts() => showDialog<void>(
     context: context,
@@ -599,6 +691,7 @@ class _ShellState extends State<Shell> {
           Text('Atajos de teclado', style: TextStyle(fontSize: 14)),
         ],
       ),
+      scrollable: true,
       content: SizedBox(
         width: 380,
         child: Column(
@@ -637,7 +730,6 @@ class _ShellState extends State<Shell> {
     ),
   );
 
-  @override
   @override
   Widget build(BuildContext context) {
     return CallbackShortcuts(
@@ -702,6 +794,58 @@ class _ShellState extends State<Shell> {
         Icons.sync,
       ),
     };
+    final icons = <Widget>[
+      if (_update != null)
+        Padding(
+          padding: const EdgeInsets.only(right: 6),
+          child: FilledButton.icon(
+            style: FilledButton.styleFrom(backgroundColor: Gh.added, visualDensity: VisualDensity.compact),
+            onPressed: _showUpdate,
+            icon: const Icon(Icons.system_update_alt, size: 16),
+            label: Text('Actualizar a ${_update!.tag}'),
+          ),
+        ),
+      IconButton(
+        tooltip: 'Personalización (Ctrl+,)',
+        iconSize: 18,
+        onPressed: () => showPersonalize(context, s),
+        icon: const Icon(Icons.palette_outlined),
+      ),
+      IconButton(tooltip: 'Bienvenida y consejos', iconSize: 18, onPressed: _showWelcome, icon: const Icon(Icons.help_outline)),
+      IconButton(tooltip: 'Atajos de teclado (Ctrl+/)', iconSize: 18, onPressed: _showShortcuts, icon: const Icon(Icons.keyboard_outlined)),
+      IconButton(
+        tooltip: _sessionProblem ? 'Cuentas: hay una sesión vencida' : 'Cuentas',
+        iconSize: 18,
+        onPressed: () => showAccountsDialog(context, s, _sessions, () => setState(() {})),
+        icon: Badge(
+          isLabelVisible: _sessionProblem,
+          backgroundColor: Gh.deleted,
+          smallSize: 8,
+          child: const Icon(Icons.manage_accounts_outlined),
+        ),
+      ),
+      if (_repo != null) ...[
+        IconButton(
+          tooltip: 'Abrir carpeta',
+          iconSize: 18,
+          onPressed: () => _openFolder(_repo!),
+          icon: const Icon(Icons.folder_open_outlined),
+        ),
+        IconButton(tooltip: 'Abrir en el editor', iconSize: 18, onPressed: () => _openEditor(_repo!), icon: const Icon(Icons.code)),
+        IconButton(tooltip: 'Abrir en la terminal', iconSize: 18, onPressed: () => _openTerminal(_repo!), icon: const Icon(Icons.terminal)),
+        if (webName(_origins[_repo]) case final web?)
+          IconButton(
+            tooltip: 'Ver en $web (Ctrl+Shift+G)',
+            iconSize: 18,
+            onPressed: () => _openWeb(repoWebUrl(_origins[_repo])),
+            icon: const Icon(Icons.open_in_new),
+          ),
+        IconButton(tooltip: 'Papelera', iconSize: 18, onPressed: _showTrash, icon: const Icon(Icons.delete_outline)),
+        const SizedBox(width: Gh.sp / 2),
+      ],
+    ];
+    // Rama y sincronizar ceden lugar a los íconos cuando la ventana es angosta.
+    final side = ((MediaQuery.sizeOf(context).width - s.sidebarWidth - 330) / 2).clamp(130.0, 230.0);
     return Container(
       height: Gh.toolbarHeight,
       decoration: BoxDecoration(
@@ -721,17 +865,17 @@ class _ShellState extends State<Shell> {
             onSecondary: _repo == null ? (at) => _addMenuAt(at) : (at) => _repoMenu(_repo!, at),
           ),
           ToolbarButton(
-            width: 230,
+            width: side,
             icon: Icons.call_split,
             title: 'Rama actual',
             label: b?.name ?? '—',
             open: _foldout == Foldout.branches,
             dropdown: true,
             onTap: _repo == null ? null : () => setState(() => _foldout = _foldout == Foldout.branches ? Foldout.none : Foldout.branches),
-            onSecondary: _repo == null || b == null ? null : _branchMenu,
+            onSecondary: _repo == null || b == null ? null : (at) => _branchMenu(at),
           ),
           ToolbarButton(
-            width: 230,
+            width: side,
             icon: syncIcon,
             title: syncTitle,
             label: _syncing ? 'Sincronizando…' : syncLabel,
@@ -739,58 +883,24 @@ class _ShellState extends State<Shell> {
             onTap: _repo == null || b == null || _syncing ? null : _sync,
             onSecondary: _repo == null || b == null || _syncing ? null : _syncMenu,
           ),
-          // El hueco libre de la barra: escena en tira y la mascota.
-          const Expanded(child: ToolbarDecor()),
-          if (_update != null)
-            Padding(
-              padding: const EdgeInsets.only(right: 6),
-              child: FilledButton.icon(
-                style: FilledButton.styleFrom(backgroundColor: Gh.added, visualDensity: VisualDensity.compact),
-                onPressed: _showUpdate,
-                icon: const Icon(Icons.system_update_alt, size: 16),
-                label: Text('Actualizar a ${_update!.tag}'),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (_, box) => Row(
+                children: [
+                  // El hueco libre de la barra: escena en tira y la mascota.
+                  const Expanded(child: ToolbarDecor()),
+                  // En una ventana angosta los íconos se deslizan en vez de cortarse.
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: box.maxWidth),
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(children: icons),
+                    ),
+                  ),
+                ],
               ),
             ),
-          IconButton(
-            tooltip: 'Personalización (Ctrl+,)',
-            iconSize: 18,
-            onPressed: () => showPersonalize(context, s),
-            icon: const Icon(Icons.palette_outlined),
           ),
-          IconButton(
-            tooltip: 'Atajos de teclado (Ctrl+/)',
-            iconSize: 18,
-            onPressed: _showShortcuts,
-            icon: const Icon(Icons.keyboard_outlined),
-          ),
-          IconButton(
-            tooltip: _sessionProblem ? 'Cuentas: hay una sesión vencida' : 'Cuentas',
-            iconSize: 18,
-            onPressed: () => showAccountsDialog(context, s, _sessions, () => setState(() {})),
-            icon: Badge(
-              isLabelVisible: _sessionProblem,
-              backgroundColor: Gh.deleted,
-              smallSize: 8,
-              child: const Icon(Icons.manage_accounts_outlined),
-            ),
-          ),
-          if (_repo != null) ...[
-            IconButton(
-              tooltip: 'Abrir carpeta',
-              iconSize: 18,
-              onPressed: () => _openFolder(_repo!),
-              icon: const Icon(Icons.folder_open_outlined),
-            ),
-            IconButton(tooltip: 'Abrir en el editor', iconSize: 18, onPressed: () => _openEditor(_repo!), icon: const Icon(Icons.code)),
-            IconButton(
-              tooltip: 'Abrir en la terminal',
-              iconSize: 18,
-              onPressed: () => _openTerminal(_repo!),
-              icon: const Icon(Icons.terminal),
-            ),
-            IconButton(tooltip: 'Papelera', iconSize: 18, onPressed: _showTrash, icon: const Icon(Icons.delete_outline)),
-            const SizedBox(width: Gh.sp / 2),
-          ],
         ],
       ),
     );
@@ -802,6 +912,23 @@ class _ShellState extends State<Shell> {
     } catch (e) {
       _snack('No se pudo abrir la carpeta: $e');
     }
+  }
+
+  /// Abre una página del repo en el navegador; [url] null = el repo no tiene
+  /// remoto o no es de GitHub ni de Azure.
+  Future<void> _openWeb(String? url) async {
+    if (url == null) return _snack('Este repo no está en GitHub ni en Azure DevOps.');
+    try {
+      await openUrl(url);
+    } catch (e) {
+      _snack('No se pudo abrir el navegador: $e');
+    }
+  }
+
+  Future<void> _openBranchWeb() async {
+    final branch = _branch?.remoteName;
+    if (branch == null) return _snack('Esta rama todavía no está publicada.');
+    await _openWeb(branchWebUrl(_origins[_repo], branch));
   }
 
   Future<void> _openTerminal(String path) async {
@@ -849,6 +976,7 @@ class _ShellState extends State<Shell> {
         menuItem('folder', Icons.folder_open_outlined, 'Abrir carpeta'),
         menuItem('editor', Icons.code, 'Abrir en el editor'),
         menuItem('terminal', Icons.terminal, 'Abrir en la terminal'),
+        if (webName(_origins[repo]) case final web?) menuItem('web', Icons.open_in_new, 'Ver en $web'),
         menuItem('copy', Icons.content_copy, 'Copiar ruta'),
         const PopupMenuDivider(),
         menuItem('group', Icons.drive_file_move_outlined, 'Mover a grupo…'),
@@ -867,6 +995,8 @@ class _ShellState extends State<Shell> {
         await _openEditor(repo);
       case 'terminal':
         await _openTerminal(repo);
+      case 'web':
+        await _openWeb(repoWebUrl(_origins[repo]));
       case 'copy':
         await Clipboard.setData(ClipboardData(text: repo));
       case 'account':
@@ -1066,25 +1196,388 @@ class _ShellState extends State<Shell> {
   }
 
   /// Menú de la barra "Rama actual": lo mismo que su desplegable, a mano.
-  Future<void> _branchMenu(Offset at) async {
-    final b = _branch!;
+  /// Menú de una rama local: la actual (barra) o cualquiera de la lista.
+  Future<void> _branchMenu(Offset at, {String? name}) async {
+    final repo = _repo!, b = _branch!, origin = _origins[repo];
+    final branch = name ?? b.name, current = branch == b.name;
+    final (bases, remoteMain) = await baseBranches(repo);
+    final published = await publishedSha(repo, branch) != null;
+    if (!mounted) return;
+    final shared = isSharedBranch(branch, remoteMain: remoteMain);
+    final web = webName(origin);
     final action = await showMenu<String>(
       context: context,
       position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
       items: [
-        menuItem('switch', Icons.call_split, 'Cambiar de rama…'),
-        menuItem('new', Icons.add, 'Nueva rama…'),
+        if (name == null) ...[
+          menuItem('switch', Icons.call_split, 'Cambiar de rama…'),
+          menuItem('new', Icons.add, 'Nueva rama…'),
+          const PopupMenuDivider(),
+        ],
+        current
+            ? menuItem('merge', Icons.merge, 'Traer cambios de otra rama…')
+            : menuItem('merge', Icons.merge, 'Traer sus cambios a "${b.name}"…'),
+        if (web != null && published && remoteMain != 'origin/$branch') menuItem('pr', Icons.call_merge, 'Crear pull request…'),
+        if (web != null) menuItem('prs', Icons.list_alt, 'Ver los pull requests'),
         const PopupMenuDivider(),
         menuItem('copy', Icons.content_copy, 'Copiar nombre de la rama'),
+        if (web != null && published) menuItem('web', Icons.open_in_new, 'Ver la rama en $web'),
+        // Una rama de todos no se toca; sin remoto (repo local) sí se renombra.
+        if (!shared || origin == null) ...[
+          const PopupMenuDivider(),
+          menuItem('rename', Icons.drive_file_rename_outline, 'Renombrar…'),
+          if (!current && !shared) menuItem('delete', Icons.delete_outline, 'Eliminar…', danger: true),
+        ],
       ],
     );
+    if (action == null || !mounted) return;
+    setState(() => _foldout = action == 'switch' ? Foldout.branches : Foldout.none);
     switch (action) {
-      case 'switch':
-        setState(() => _foldout = Foldout.branches);
       case 'new':
         await _newBranch();
+      case 'merge':
+        await _mergeFrom(current ? null : branch);
+      case 'pr':
+        await _newPullRequest(branch, bases, remoteMain);
+      case 'prs':
+        await _openWeb(pullRequestsUrl(origin));
       case 'copy':
-        await Clipboard.setData(ClipboardData(text: b.name));
+        await Clipboard.setData(ClipboardData(text: branch));
+      case 'web':
+        await _openWeb(branchWebUrl(origin, branch));
+      case 'rename':
+        await _renameBranch(branch);
+      case 'delete':
+        await _deleteBranch(branch);
+    }
+  }
+
+  /// Menú de una rama que solo está en el remoto. Nada que la cambie: puede ser
+  /// de otra persona.
+  Future<void> _remoteBranchMenu(String ref, Offset at) async {
+    final web = webName(_origins[_repo]), short = ref.substring(ref.indexOf('/') + 1);
+    final action = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
+      items: [
+        menuItem('merge', Icons.merge, 'Traer sus cambios a "${_branch?.name}"…'),
+        menuItem('copy', Icons.content_copy, 'Copiar nombre de la rama'),
+        if (web != null) menuItem('web', Icons.open_in_new, 'Ver la rama en $web'),
+      ],
+    );
+    if (action == null || !mounted) return;
+    setState(() => _foldout = Foldout.none);
+    switch (action) {
+      case 'merge':
+        await _mergeFrom(ref);
+      case 'copy':
+        await Clipboard.setData(ClipboardData(text: short));
+      case 'web':
+        await _openWeb(branchWebUrl(_origins[_repo], short));
+    }
+  }
+
+  /// Corre [op] con la cuenta del repo; si la sesión venció, login y otra vez.
+  /// Devuelve si salió bien (si no, ya lo avisó).
+  Future<bool> _remoteOp(Future<void> Function(Map<String, String> env) op) async {
+    final repo = _repo!, account = _account;
+    setState(() => _syncing = true);
+    try {
+      await op(await gitAuthEnv(account, _origins[repo]));
+      return true;
+    } on GitException catch (e) {
+      if (isAuthError(e.message) && account != null && mounted && await askLogin(context, account, targetOf(_origins[repo]))) {
+        return _remoteOp(op);
+      }
+      _snack(e.friendly);
+      return false;
+    } finally {
+      if (mounted) setState(() => _syncing = false);
+      await _refresh();
+    }
+  }
+
+  static const _notYours = 'este repo es del trabajo o de otra persona, y ahí MickHub no cambia ramas del remoto';
+
+  Future<void> _renameBranch(String branch) async {
+    final repo = _repo!, web = webName(_origins[repo]) ?? 'el remoto';
+    final published = await publishedSha(repo, branch) != null;
+    if (!mounted) return;
+    if (published && !ownsRemote(_origins[repo], _account)) {
+      return _snack('"$branch" ya está publicada y $_notYours. Si quieres otro nombre, crea una rama nueva desde ella.');
+    }
+    final ctrl = TextEditingController(text: branch);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Renombrar rama', style: TextStyle(fontSize: 14)),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(controller: ctrl, autofocus: true, onSubmitted: (v) => Navigator.pop(c, v)),
+              const SizedBox(height: Gh.sp),
+              Text(
+                published
+                    ? 'También cambia en $web: se sube con el nombre nuevo (con los commits que falten subir) y se quita el viejo. '
+                          'Si tiene un pull request abierto, se cierra.'
+                    : 'Solo existe en tu máquina: no cambia nada en el remoto.',
+                style: TextStyle(color: published ? Gh.modified : Gh.textSecondary),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancelar')),
+          FilledButton(onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('Renombrar')),
+        ],
+      ),
+    );
+    disposeAfterDialog(ctrl);
+    final to = branchName(name ?? '');
+    if (to.isEmpty || to == branch) return;
+    if (await _remoteOp((env) => renameBranch(repo, branch, to, remote: published, env: env))) {
+      _snack('"$branch" ahora se llama "$to".');
+    }
+  }
+
+  Future<void> _deleteBranch(String branch) async {
+    final repo = _repo!, web = webName(_origins[repo]) ?? 'el remoto';
+    final published = await publishedSha(repo, branch) != null, own = ownsRemote(_origins[repo], _account);
+    final (local, both) = await (onlyInBranch(repo, branch), onlyInBranch(repo, branch, alsoRemote: true)).wait;
+    if (!mounted) return;
+    var remote = false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setD) {
+          final lost = remote ? both : local;
+          return AlertDialog(
+            title: Text('Eliminar la rama "$branch"', style: const TextStyle(fontSize: 14)),
+            scrollable: true,
+            content: SizedBox(
+              width: 460,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (lost.isEmpty)
+                    const Text('Todos sus commits están también en otra rama o en el remoto: no se pierde nada.')
+                  else ...[
+                    Text(
+                      lost.length == 1
+                          ? 'Tiene 1 commit que no está en ningún otro lado:'
+                          : 'Tiene ${lost.length} commits que no están en ningún otro lado:',
+                      style: const TextStyle(color: Gh.deleted),
+                    ),
+                    for (final k in lost.take(5)) Text('  • ${k.summary}', overflow: TextOverflow.ellipsis),
+                    if (lost.length > 5) Text('  y ${lost.length - 5} más'),
+                  ],
+                  const SizedBox(height: Gh.sp),
+                  if (published && own)
+                    InkWell(
+                      onTap: () => setD(() => remote = !remote),
+                      child: Row(
+                        children: [
+                          Checkbox(value: remote, onChanged: (v) => setD(() => remote = v!)),
+                          Expanded(child: Text('Eliminarla también en $web')),
+                        ],
+                      ),
+                    )
+                  else if (published)
+                    Text('Solo se borra tu copia. En $web sigue igual: $_notYours.', style: TextStyle(color: Gh.textSecondary)),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancelar')),
+              FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: Gh.deleted),
+                onPressed: () => Navigator.pop(c, true),
+                child: Text(remote ? 'Eliminar aquí y en $web' : 'Eliminar'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (ok != true) return;
+    String? sha;
+    if (!await _remoteOp((env) async => sha = await deleteBranch(repo, branch, remote: remote, env: env)) || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 12),
+        persist: false,
+        content: Text(remote ? 'Se eliminó "$branch" aquí y en $web.' : 'Se eliminó "$branch" de tu máquina.'),
+        action: SnackBarAction(
+          label: 'Deshacer',
+          onPressed: () async {
+            try {
+              await restoreBranch(repo, branch, sha!);
+              _snack(remote ? '"$branch" volvió a tu máquina. Publícala si la quieres otra vez en $web.' : '"$branch" volvió.');
+            } on GitException catch (e) {
+              _snack(e.friendly);
+            }
+            await _refresh();
+          },
+        ),
+      ),
+    );
+  }
+
+  /// Trae otra rama a la actual con merge (en el trabajo: poner la rama personal
+  /// al día con la general). Sin [from], propone la principal del remoto.
+  Future<void> _mergeFrom(String? from) async {
+    final repo = _repo!, account = _account, into = _branch!.name;
+    if (await mergeState(repo) != MergeState.none) return _snack('Hay un conflicto sin terminar: resuélvelo primero en Cambios.');
+    var fetched = true;
+    if (_origins[repo] != null) {
+      setState(() => _syncing = true);
+      try {
+        await git(['fetch', '--prune'], cwd: repo, env: await gitAuthEnv(account, _origins[repo]));
+        _lastFetch[repo] = DateTime.now();
+      } on GitException {
+        fetched = false; // sin red o sesión vencida: se puede con lo último traído
+      } finally {
+        if (mounted) setState(() => _syncing = false);
+      }
+    }
+    final all = (await branchBases(repo)).where((b) => b != into).toList();
+    if (all.isEmpty) return _snack('No hay otra rama de donde traer.');
+    final (_, main) = await baseBranches(repo);
+    var ref = [
+      from,
+      main,
+      'origin/main',
+      'origin/master',
+      'origin/desarrollo',
+      'origin/develop',
+    ].firstWhere(all.contains, orElse: () => all.first)!;
+    var count = commitsToMerge(repo, ref);
+    if (!mounted) return;
+    final n = await showDialog<int>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setD) => FutureBuilder(
+          future: count,
+          builder: (c, snap) {
+            final n = snap.connectionState == ConnectionState.done ? snap.data : null;
+            return AlertDialog(
+              title: Text('Traer cambios a "$into"', style: const TextStyle(fontSize: 14)),
+              content: SizedBox(
+                width: 440,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Text('Desde  '),
+                        Expanded(
+                          child: DropdownButton<String>(
+                            value: ref,
+                            isExpanded: true,
+                            isDense: true,
+                            items: [
+                              for (final b in all)
+                                DropdownMenuItem(
+                                  value: b,
+                                  child: Text(b, overflow: TextOverflow.ellipsis),
+                                ),
+                            ],
+                            onChanged: (v) => setD(() {
+                              ref = v!;
+                              count = commitsToMerge(repo, ref);
+                            }),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: Gh.sp),
+                    Text(switch (n) {
+                      null => 'Contando…',
+                      0 => '"$into" ya tiene todo lo de $ref.',
+                      1 => 'Entra 1 commit. No se sube nada hasta que hagas push.',
+                      _ => 'Entran $n commits. No se sube nada hasta que hagas push.',
+                    }),
+                    if (!fetched)
+                      const Padding(
+                        padding: EdgeInsets.only(top: Gh.sp),
+                        child: Text(
+                          'No pude hacer fetch: esto es lo último que se había traído del remoto.',
+                          style: TextStyle(color: Gh.modified),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancelar')),
+                FilledButton(onPressed: (n ?? 0) == 0 ? null : () => Navigator.pop(c, n), child: const Text('Traer')),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+    if (n == null) return;
+    final done = n == 1 ? 'Entró 1 commit de $ref.' : 'Entraron $n commits de $ref.';
+    Future<void> run({bool autostash = false}) async {
+      await mergeBranch(repo, ref, identity: account?.identityArgs ?? const [], autostash: autostash);
+      final clash = await mergeState(repo) == MergeState.stash;
+      if (clash) setState(() => _tab = RepoTab.changes);
+      _snack(clash ? '$done Chocaron con tus cambios sin commitear: resuélvelo en Cambios.' : done);
+    }
+
+    try {
+      await run();
+    } on GitException catch (e) {
+      final hit = [
+        for (final p in await protectedFiles(repo))
+          if (e.message.contains(p.path)) p.path,
+      ];
+      final blocking = pullBlockedBy(e.message);
+      if (await mergeState(repo) == MergeState.merge) {
+        setState(() => _tab = RepoTab.changes);
+        _snack('Hay conflictos. Resuélvelos en Cambios (aviso naranja arriba) o aborta el merge.');
+      } else if (hit.isNotEmpty) {
+        await _protectedConflict(hit);
+      } else if (blocking != null && await _askAutostash(blocking)) {
+        try {
+          await run(autostash: true);
+        } on GitException catch (e2) {
+          if (await mergeState(repo) == MergeState.merge) setState(() => _tab = RepoTab.changes);
+          _snack(e2.friendly);
+        }
+      } else if (blocking == null) {
+        _snack(e.friendly);
+      }
+    } finally {
+      await _refresh();
+    }
+  }
+
+  /// Abre en el navegador el formulario del pull request de [branch].
+  Future<void> _newPullRequest(String branch, List<String> bases, String? main) async {
+    final remote = {
+      for (final b in bases)
+        if (b.startsWith('origin/')) b.substring(7),
+    };
+    final base = [
+      main?.substring(7),
+      'main',
+      'master',
+      'desarrollo',
+      'develop',
+    ].firstWhere((b) => remote.contains(b) && b != branch, orElse: () => null);
+    if (base == null) return _openWeb(pullRequestsUrl(_origins[_repo]));
+    await _openWeb(newPullRequestUrl(_origins[_repo], branch, base));
+    if (branch == _branch?.name && _branch!.ahead > 0) {
+      _snack(
+        'Tienes ${_branch!.ahead == 1 ? '1 commit' : '${_branch!.ahead} commits'} sin subir: no saldrán en el pull request hasta que hagas push.',
+      );
     }
   }
 
@@ -1235,7 +1728,7 @@ class _ShellState extends State<Shell> {
     try {
       await createBranch(repo, name, base);
     } on GitException catch (e) {
-      _snack(e.message);
+      _snack(e.friendly);
     }
     await _refresh();
   }
@@ -1340,13 +1833,17 @@ class _ShellState extends State<Shell> {
           const Positioned.fill(child: SceneBackdrop()),
           Center(
             child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text('No hay ningún repositorio abierto', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
-            const SizedBox(height: Gh.sp * 2),
-            FilledButton.icon(onPressed: _clone, icon: const Icon(Icons.download, size: 16), label: const Text('Clonar un repositorio')),
-            const SizedBox(height: Gh.sp),
-            TextButton(onPressed: _addLocal, child: const Text('Agregar un repositorio local')),
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text('No hay ningún repositorio abierto', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+                const SizedBox(height: Gh.sp * 2),
+                FilledButton.icon(
+                  onPressed: _clone,
+                  icon: const Icon(Icons.download, size: 16),
+                  label: const Text('Clonar un repositorio'),
+                ),
+                const SizedBox(height: Gh.sp),
+                TextButton(onPressed: _addLocal, child: const Text('Agregar un repositorio local')),
               ],
             ),
           ),
@@ -1404,6 +1901,8 @@ class _ShellState extends State<Shell> {
               _refresh();
             },
             onOpenFolder: _openFolder,
+            originUrl: _origins[repo],
+            remoteBranch: _branch?.remoteName,
             onOpenEditor: () => _openEditor(repo),
             onFocusFile: (f) => _editorFocus = f,
             trash: s.trash,
@@ -1415,7 +1914,6 @@ class _ShellState extends State<Shell> {
         : HistoryPane(
             key: ValueKey(repo),
             repo: repo,
-            ahead: _branch?.ahead ?? 0,
             tick: _tick,
             layout: layout,
             onChanged: _refresh,
@@ -1424,6 +1922,10 @@ class _ShellState extends State<Shell> {
             editorCommand: s.editorCommand,
             summaries: api,
             onOpenSession: _openClaudeSession,
+            onAmend: () {
+              setState(() => _tab = RepoTab.changes);
+              _refresh();
+            },
             // ponytail: se consume al construir; el Historial solo lo lee al nacer.
             focusHash: () {
               final h = _focusHash;
@@ -1479,7 +1981,7 @@ class _ShellState extends State<Shell> {
         ),
       ],
     );
-    return Tooltip(
+    return Hint(
       message: [
         if (sum.changes > 0) sum.changes == 1 ? '1 archivo cambiado' : '${sum.changes} archivos cambiados',
         if (b.behind > 0) '${b.behind} para traer',
@@ -1597,6 +2099,7 @@ class _ShellState extends State<Shell> {
         hint: 'Filtrar ramas',
         emptyText: snap.hasData ? 'No hay ramas.' : 'Cargando…',
         action: OutlinedButton.icon(onPressed: _newBranch, icon: const Icon(Icons.add, size: 16), label: const Text('Nueva rama')),
+        onSecondary: (b, at) => remote.contains(b) ? _remoteBranchMenu(b, at) : _branchMenu(at, name: b),
         onTap: (b) => b == _branch?.name ? setState(() => _foldout = Foldout.none) : _switchBranch(b, remote: remote.contains(b)),
       );
     },
